@@ -22,17 +22,14 @@ $Script:ScriptPath = [IO.Path]::GetFullPath($MyInvocation.MyCommand.Path)
 $Script:ModDirectory = Split-Path -Parent $Script:ScriptPath
 $Script:ManifestPath = Join-Path $Script:ModDirectory "mod-manifest.json"
 if ($StateDirectory) {
-    $Script:StateDirectory = [IO.Path]::GetFullPath($StateDirectory)
+    $Script:StateBaseDirectory = [IO.Path]::GetFullPath($StateDirectory)
 }
 else {
     if (-not $env:LOCALAPPDATA) { throw "LOCALAPPDATA is unavailable; pass -StateDirectory explicitly." }
-    $Script:StateDirectory = Join-Path $env:LOCALAPPDATA "AntimatterDimensionsHoldKeysMod"
+    $Script:StateBaseDirectory = Join-Path $env:LOCALAPPDATA "AntimatterDimensionsHoldKeysMod"
 }
-$Script:StatePath = Join-Path $Script:StateDirectory "state.json"
-$Script:StateOriginalMainPath = Join-Path $Script:StateDirectory "original-main.js"
-$Script:SafetyBackupPath = Join-Path $Script:StateDirectory "pre-install-app.asar.bak"
 $Script:ProcessName = "Antimatter Dimensions"
-$Script:Utf8 = New-Object Text.UTF8Encoding($false)
+$Script:Utf8 = New-Object Text.UTF8Encoding($false, $true)
 $Script:ModEntryPaths = @("AppFiles/js/hold-keys-main.js", "AppFiles/js/hold-keys.js", "AppFiles/stylesheets/hold-keys.css")
 
 function Write-Step {
@@ -80,46 +77,10 @@ function Read-JsonFile {
     return ([IO.File]::ReadAllText($Path, $encoding) | ConvertFrom-Json)
 }
 
-function Write-JsonFileAtomic {
-    param(
-        [Parameter(Mandatory = $true)][object]$Value,
-        [Parameter(Mandatory = $true)][string]$Path
-    )
-    $directory = Split-Path -Parent $Path
-    if (-not (Test-Path -LiteralPath $directory -PathType Container)) {
-        New-Item -ItemType Directory -Path $directory -Force | Out-Null
-    }
-    $temporary = Join-Path $directory (".{0}.{1}.tmp" -f (Split-Path -Leaf $Path), [Guid]::NewGuid().ToString("N"))
-    try {
-        $json = $Value | ConvertTo-Json -Depth 20
-        [IO.File]::WriteAllText($temporary, $json, (New-Object Text.UTF8Encoding($false)))
-        if (Test-Path -LiteralPath $Path -PathType Leaf) {
-            try {
-                $rollback = Join-Path $directory (".state-rollback-{0}.json" -f [Guid]::NewGuid().ToString("N"))
-                [IO.File]::Replace($temporary, $Path, $rollback, $true)
-                if (Test-Path -LiteralPath $rollback -PathType Leaf) {
-                    Remove-Item -LiteralPath $rollback -Force
-                }
-            }
-            catch [IO.IOException] {
-                if (-not (Test-Path -LiteralPath $temporary -PathType Leaf)) { throw }
-                [IO.File]::Copy($temporary, $Path, $true)
-            }
-        }
-        else {
-            [IO.File]::Move($temporary, $Path)
-        }
-    }
-    finally {
-        if (Test-Path -LiteralPath $temporary -PathType Leaf) {
-            Remove-Item -LiteralPath $temporary -Force
-        }
-    }
-}
-
-function Get-ExistingState {
-    if (-not (Test-Path -LiteralPath $Script:StatePath -PathType Leaf)) { return $null }
-    return Read-JsonFile -Path $Script:StatePath
+function Remove-TemporaryFile {
+    param([string]$Path)
+    try { [IO.File]::Delete($Path) }
+    catch { Write-Warning-Step "Could not remove temporary file: $Path" }
 }
 
 function Get-NormalizedFullPath {
@@ -164,24 +125,52 @@ function Resolve-GameRoot {
     return $resolved
 }
 
-function Assert-PayloadIntegrity {
-    $items = @()
-    foreach ($payload in @($Script:Manifest.payload)) { $items += $payload }
-    if ($Script:Manifest.PSObject.Properties["originalFiles"]) {
-        foreach ($original in @($Script:Manifest.originalFiles)) { $items += $original }
+function Assert-Records {
+    param([object[]]$Records, [string[]]$Paths, [switch]$Local)
+    if ($Records.Count -ne $Paths.Count) { throw 'Manifest payload count mismatch.' }
+    $seen = @{}
+    foreach ($item in $Records) {
+        $path = [string]$item.archivePath
+        if ($Paths -cnotcontains $path -or $seen.ContainsKey($path) -or
+            ($item.size -isnot [int] -and $item.size -isnot [long]) -or $item.size -le 0 -or
+            $item.sha256 -isnot [string] -or $item.sha256 -notmatch '\A[0-9a-f]{64}\z') {
+            throw "Invalid or duplicate manifest entry: $path"
+        }
+        $seen[$path] = $true
+        if ($Local -and ([string]$item.source -replace '\\', '/') -notmatch '\Apayload/[\w.-]+\.(js|css)\z') {
+            throw "Invalid payload source for $path."
+        }
     }
-    foreach ($item in $items) {
-        $source = Join-Path $Script:ModDirectory ([string]$item.source)
-        if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
-            throw "Mod payload is missing: $source"
-        }
-        $diskItem = Get-Item -LiteralPath $source
-        if ([int64]$diskItem.Length -ne [int64]$item.size) {
-            throw "Mod payload size failed verification: $($item.source)"
-        }
-        $actual = Get-Sha256 -Path $source
-        if ($actual -ne ([string]$item.sha256).ToUpperInvariant()) {
-            throw "Mod payload failed SHA-256 verification: $($item.source)"
+}
+
+function Initialize-Manifest {
+    $m = $Script:Manifest
+    if ($m.schemaVersion -ne 2 -or $m.modVersion -cnotmatch '\A\d+\.\d+\.\d+\z' -or
+        $m.indexMarker -cne ('AD-HOLDKEYS-MOD:' + $m.modVersion)) { throw 'Unsupported HoldKeys manifest.' }
+    Assert-Records -Records $m.payload -Paths $Script:ModEntryPaths -Local
+    Assert-Records -Records $m.originalFiles -Paths @('main.js') -Local
+    $Script:PayloadByMarker = @{}
+    $Script:PayloadByMarker[$m.indexMarker] = $m.payload
+    $known = @($m.upgrade.knownMarkers)
+    foreach ($v in $m.upgrade.versions) {
+        $marker = [string]$v.marker
+        if ($marker -cnotmatch '\AAD-HOLDKEYS-MOD:\d+\.\d+\.\d+\z' -or $known -cnotcontains $marker -or
+            $Script:PayloadByMarker.ContainsKey($marker)) { throw "Invalid or duplicate upgrade marker: $marker" }
+        Assert-Records -Records $v.payload -Paths $Script:ModEntryPaths
+        $Script:PayloadByMarker[$marker] = $v.payload
+    }
+    if ($known.Count -ne ($Script:PayloadByMarker.Count - 1)) { throw 'Inconsistent upgrade.knownMarkers and upgrade.versions.' }
+    foreach ($value in @($m.compat.scriptAnchor, $m.compat.styleAnchor, $m.compat.modScriptTag, $m.compat.modStyleTag)) {
+        if ([string]::IsNullOrWhiteSpace($value)) { throw 'Empty index anchor or tag in manifest.' }
+    }
+    if (-not $m.compat.hotkeySignatures -or -not $m.compat.requiredEntries) { throw 'Missing game compatibility checks.' }
+}
+
+function Assert-PayloadIntegrity {
+    foreach ($item in @($Script:Manifest.payload) + @($Script:Manifest.originalFiles)) {
+        $source = Join-Path $Script:ModDirectory $item.source
+        if ((Get-Item -LiteralPath $source).Length -ne $item.size -or (Get-Sha256 -Path $source) -ne $item.sha256) {
+            throw "Mod payload failed size or SHA-256 verification: $source"
         }
     }
 }
@@ -208,7 +197,7 @@ function Read-AsarHeader {
         }
         $jsonBytes = $reader.ReadBytes([int]$jsonLength)
         if ($jsonBytes.Length -ne $jsonLength) { throw "ASAR header is truncated." }
-        $json = (New-Object Text.UTF8Encoding($false)).GetString($jsonBytes)
+        $json = $Script:Utf8.GetString($jsonBytes)
         return [pscustomobject]@{
             Tree = $json | ConvertFrom-Json
             DataOffset = $dataOffset
@@ -232,10 +221,11 @@ function Get-AsarEntry {
     for ($index = 0; $index -lt $parts.Count; $index += 1) {
         $property = $files.PSObject.Properties[$parts[$index]]
         if (-not $property) { return $null }
+        if ($property.Name -cne $parts[$index] -or $null -eq $property.Value) { throw "Invalid or case-conflicting entry: $ArchivePath" }
         $entry = $property.Value
         if ($index -eq $parts.Count - 1) { return $entry }
         $childFiles = $entry.PSObject.Properties["files"]
-        if (-not $childFiles) { return $null }
+        if (-not $childFiles) { throw "ASAR path collision: $ArchivePath" }
         $files = $childFiles.Value
     }
     return $null
@@ -290,6 +280,17 @@ function Remove-AsarEntry {
     $files.PSObject.Properties.Remove($leaf) | Out-Null
 }
 
+function Assert-PackedEntry {
+    param($Header, $Entry, [string]$InternalPath)
+    if (-not $Entry -or $Entry.PSObject.Properties['link'] -or $Entry.PSObject.Properties['files'] -or
+        ($Entry.PSObject.Properties['unpacked'] -and $Entry.unpacked) -or
+        ($Entry.size -isnot [int] -and $Entry.size -isnot [long]) -or $Entry.size -lt 0 -or
+        [string]$Entry.offset -notmatch '\A[0-9]+\z' -or
+        [long]$Entry.offset -gt ($Header.ArchiveLength - $Header.DataOffset - [long]$Entry.size)) {
+        throw "Missing, unpacked or invalid ASAR entry: $InternalPath"
+    }
+}
+
 function Read-AsarFileBytes {
     param(
         [Parameter(Mandatory = $true)][string]$ArchivePath,
@@ -297,18 +298,13 @@ function Read-AsarFileBytes {
         [Parameter(Mandatory = $true)][string]$InternalPath
     )
     $entry = Get-AsarEntry -Tree $Header.Tree -ArchivePath $InternalPath
-    if (-not $entry) { throw "Packed ASAR file was not found: $InternalPath" }
-    $unpackedProperty = $entry.PSObject.Properties["unpacked"]
-    $offsetProperty = $entry.PSObject.Properties["offset"]
-    $sizeProperty = $entry.PSObject.Properties["size"]
-    if (($unpackedProperty -and [bool]$unpackedProperty.Value) -or -not $offsetProperty -or -not $sizeProperty) {
-        throw "Packed ASAR file was not found: $InternalPath"
-    }
-    $size = [int64]$sizeProperty.Value
+    Assert-PackedEntry $Header $entry $InternalPath
+    $size = [long]$entry.size
     if ($size -gt [int]::MaxValue) { throw "ASAR entry is too large to read: $InternalPath" }
+
     $stream = [IO.File]::Open($ArchivePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
     try {
-        $stream.Position = [int64]$Header.DataOffset + [int64]([string]$offsetProperty.Value)
+        $stream.Position = [int64]$Header.DataOffset + [int64]$entry.offset
         $bytes = New-Object byte[] ([int]$size)
         $read = 0
         while ($read -lt $bytes.Length) {
@@ -351,32 +347,8 @@ function Copy-StreamRange {
 }
 
 function Copy-FileBytes {
-    param(
-        [Parameter(Mandatory = $true)][string]$Source,
-        [Parameter(Mandatory = $true)][string]$Destination
-    )
-    $input = [IO.File]::Open($Source, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-    $output = [IO.File]::Open($Destination, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
-    try {
-        $input.CopyTo($output)
-    }
-    finally {
-        $output.Dispose()
-        $input.Dispose()
-    }
-}
-
-function Replace-FileAtomically {
-    param(
-        [Parameter(Mandatory = $true)][string]$Replacement,
-        [Parameter(Mandatory = $true)][string]$Destination
-    )
-    $directory = Split-Path -Parent $Destination
-    $rollback = Join-Path $directory (".ad-holdkeys-rollback-{0}.asar" -f [Guid]::NewGuid().ToString("N"))
-    [IO.File]::Replace($Replacement, $Destination, $rollback, $true)
-    if (Test-Path -LiteralPath $rollback -PathType Leaf) {
-        Remove-Item -LiteralPath $rollback -Force
-    }
+    param([string]$Source, [string]$Destination)
+    [IO.File]::Copy($Source, $Destination, $false)
 }
 
 function Assert-GameNotRunning {
@@ -404,210 +376,217 @@ function Get-VerifiedPayloadBytes {
     throw "Manifest payload entry was not found: $ArchivePath"
 }
 
-function Get-VerifiedOriginalMainBytes {
-    $original = $null
-    foreach ($item in @($Script:Manifest.originalFiles)) {
-        if ([string]$item.archivePath -eq "main.js") { $original = $item; break }
-    }
-    if (-not $original) { throw "Manifest has no original main.js copy to restore." }
-    $source = Join-Path $Script:ModDirectory ([string]$original.source)
-    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "Original main.js copy is missing: $source" }
-    $bytes = [IO.File]::ReadAllBytes($source)
-    if ($bytes.LongLength -ne [int64]$original.size) { throw "Original main.js copy failed size verification." }
-    if ((Get-BytesSha256 -Bytes $bytes) -ne ([string]$original.sha256).ToUpperInvariant()) {
-        throw "Original main.js copy failed SHA-256 verification."
-    }
-    return ,$bytes
+function Find-UniqueMatch {
+    param([string]$Text, [string]$Pattern, [string]$Description)
+    $found = [regex]::Matches($Text, $Pattern)
+    if ($found.Count -ne 1) { throw "Expected exactly one $Description; found $($found.Count)." }
+    return $found[0]
 }
 
-function Test-HotkeySignatures {
-    param([Parameter(Mandatory = $true)][string]$AppJsText)
-    $missing = @()
-    foreach ($signature in @($Script:Manifest.compat.hotkeySignatures)) {
-        if (-not $AppJsText.Contains([string]$signature)) { $missing += [string]$signature }
+function Get-MainAnchors {
+    param([string]$Text)
+    $path = Find-UniqueMatch $Text '(?m)^\uFEFF?const[ \t]+path[ \t]*=[ \t]*require\((["''])path\1\);?[ \t]*\r?\n' 'path require in main.js'
+    $create = Find-UniqueMatch $Text '(?m)^[ \t]*function[ \t]+createWindow[ \t]*\(' 'createWindow declaration'
+    $window = Find-UniqueMatch $Text '(?m)^[ \t]*(?:(?:const|let|var)[ \t]+)?mainWindow[ \t]*=[ \t]*new[ \t]+BrowserWindow[ \t]*\(' 'mainWindow construction'
+    $load = Find-UniqueMatch $Text '(?m)^[ \t]*mainWindow\.loadFile\((["''])AppFiles/index\.html\1\)' 'game loadFile call'
+    $comment = [regex]::Matches($Text, '(?m)^  // and load the index\.html of the app\.[ \t]*\r?$')
+    if ($comment.Count -gt 1) { throw 'Ambiguous main.js load anchor.' }
+    $attach = $load.Index
+    if ($comment.Count -eq 1) { $attach = $comment[0].Index }
+    if ($path.Index -ge $create.Index -or $create.Index -ge $window.Index -or $window.Index -ge $attach -or $attach -gt $load.Index) {
+        throw 'Unexpected main.js anchor order.'
     }
-    return $missing
+    return [pscustomobject]@{ PathEnd = $path.Index + $path.Length; Window = $window.Index; Attach = $attach; Load = $load.Index; Create = $create.Index }
 }
 
-function Get-ModFingerprint {
-    param([Parameter(Mandatory = $true)][string]$AsarPath)
-
-    $header = Read-AsarHeader -Path $AsarPath
-    $fingerprint = [pscustomobject]@{
-        Header = $header
-        Marker = $null
-        GameVersion = $null
-        ZhPatchPresent = $false
-        MainJsModded = $false
-        ModEntries = @()
-        MissingRequired = @()
-        MissingHotkeySignatures = @()
-    }
-
-    foreach ($required in @($Script:Manifest.compat.requiredEntries)) {
-        if (-not (Get-AsarEntry -Tree $header.Tree -ArchivePath ([string]$required))) {
-            $fingerprint.MissingRequired = @($fingerprint.MissingRequired + [string]$required)
-        }
-    }
-
-    $indexEntry = Get-AsarEntry -Tree $header.Tree -ArchivePath "AppFiles/index.html"
-    if ($indexEntry) {
-        $indexText = Read-AsarText -AsarPath $AsarPath -Header $header -InternalPath "AppFiles/index.html"
-        $markerMatch = [regex]::Match($indexText, "AD-HOLDKEYS-MOD:[0-9][0-9.]*")
-        if ($markerMatch.Success) { $fingerprint.Marker = $markerMatch.Value }
-        $fingerprint.ZhPatchPresent = $indexText.Contains("AD-ZH-CN-PATCH:")
-    }
-
-    $versionFile = [string]$Script:Manifest.game.versionFile
-    if (Get-AsarEntry -Tree $header.Tree -ArchivePath $versionFile) {
-        $versionText = (Read-AsarText -AsarPath $AsarPath -Header $header -InternalPath $versionFile).Trim()
-        try {
-            $versionJson = $versionText | ConvertFrom-Json
-            if ($versionJson -and $versionJson.PSObject.Properties["version"]) {
-                $versionText = [string]$versionJson.version
-            }
-        }
-        catch {
-            # version.txt is not JSON; use the raw text.
-        }
-        $fingerprint.GameVersion = $versionText
-    }
-
-    if (Get-AsarEntry -Tree $header.Tree -ArchivePath "main.js") {
-        $mainText = Read-AsarText -AsarPath $AsarPath -Header $header -InternalPath "main.js"
-        $fingerprint.MainJsModded = $mainText.Contains("hold-keys-main")
-    }
-
-    foreach ($entryPath in $Script:ModEntryPaths) {
-        if (Get-AsarEntry -Tree $header.Tree -ArchivePath $entryPath) {
-            $fingerprint.ModEntries = @($fingerprint.ModEntries + $entryPath)
-        }
-    }
-
-    if ($fingerprint.MissingRequired.Count -eq 0) {
-        $appJsText = Read-AsarText -AsarPath $AsarPath -Header $header -InternalPath "AppFiles/js/app.js"
-        $fingerprint.MissingHotkeySignatures = @(Test-HotkeySignatures -AppJsText $appJsText)
-    }
-
-    return $fingerprint
-}
-
-function Get-PayloadMismatches {
-    param(
-        [Parameter(Mandatory = $true)][string]$AsarPath,
-        [Parameter(Mandatory = $true)][object]$Header
+function Get-MainHooks {
+    param([string]$NewLine)
+    $lines = @(
+        "const holdKeysMain = require('./AppFiles/js/hold-keys-main')"
+        ''
+        "app.commandLine.appendSwitch('disable-background-timer-throttling')"
+        "app.commandLine.appendSwitch('disable-renderer-backgrounding')"
+        "app.commandLine.appendSwitch('disable-backgrounding-occluded-windows')"
+        'holdKeysMain.install()'
+        ''
     )
-    $mismatches = @()
-    foreach ($payload in @($Script:Manifest.payload)) {
-        $entry = Get-AsarEntry -Tree $Header.Tree -ArchivePath ([string]$payload.archivePath)
-        $ok = $entry -ne $null -and [int64]$entry.size -eq [int64]$payload.size
-        if ($ok) {
-            $bytes = Read-AsarFileBytes -ArchivePath $AsarPath -Header $Header -InternalPath ([string]$payload.archivePath)
-            $ok = (Get-BytesSha256 -Bytes $bytes) -eq ([string]$payload.sha256).ToUpperInvariant()
-        }
-        if (-not $ok) { $mismatches = @($mismatches + [string]$payload.archivePath) }
-    }
-    return $mismatches
+    return [pscustomobject]@{ Install = $lines -join $NewLine; Attach = '  holdKeysMain.attachWindow(mainWindow)' + $NewLine + $NewLine }
 }
 
 function ConvertTo-ModdedMainJsText {
     param([Parameter(Mandatory = $true)][string]$Text)
-    if ($Text.Contains("hold-keys-main")) { throw "main.js already contains HoldKeys hooks." }
-
-    if ($Text.Contains("`r`n")) { $nl = "`r`n" } else { $nl = "`n" }
-
-    $requireAnchor = "const path = require('path')"
-    $commentAnchor = "  // and load the index.html of the app."
-    if (-not $Text.Contains($requireAnchor)) { throw "main.js anchor was not found: '$requireAnchor'." }
-    if (-not $Text.Contains($commentAnchor)) { throw "main.js anchor was not found: '$commentAnchor'." }
-
-    $hookBlock = "const holdKeysMain = require('./AppFiles/js/hold-keys-main')" + $nl +
-        $nl +
-        "app.commandLine.appendSwitch('disable-background-timer-throttling')" + $nl +
-        "app.commandLine.appendSwitch('disable-renderer-backgrounding')" + $nl +
-        "app.commandLine.appendSwitch('disable-backgrounding-occluded-windows')" + $nl +
-        "holdKeysMain.install()" + $nl
-    $attachBlock = "  holdKeysMain.attachWindow(mainWindow)" + $nl + $nl
-
-    $Text = $Text.Replace($requireAnchor + $nl, $requireAnchor + $nl + $hookBlock)
-    $Text = $Text.Replace($commentAnchor, $attachBlock + $commentAnchor)
-
-    if (-not $Text.Contains("holdKeysMain.install()") -or
-        -not $Text.Contains("holdKeysMain.attachWindow(mainWindow)")) {
-        throw "main.js hook injection failed verification."
-    }
-    return $Text
+    if ($Text -match 'hold-keys|holdKeysMain|AD-HOLDKEYS-MOD') { throw 'Unexpected HoldKeys code in main.js.' }
+    $anchors = Get-MainAnchors $Text
+    $nl = "`n"
+    if ($Text.Contains("`r`n")) { $nl = "`r`n" }
+    $hooks = Get-MainHooks $nl
+    return $Text.Insert($anchors.Attach, $hooks.Attach).Insert($anchors.PathEnd, $hooks.Install)
 }
 
 function ConvertTo-OriginalMainJsText {
     param([Parameter(Mandatory = $true)][string]$Text)
-    $requireHook = "const holdKeysMain = require('./AppFiles/js/hold-keys-main')"
-    if (-not $Text.Contains($requireHook) -or
-        -not $Text.Contains("holdKeysMain.install()") -or
-        -not $Text.Contains("holdKeysMain.attachWindow(mainWindow)")) {
-        throw "main.js does not match the known HoldKeys hook pattern."
+    # Remove only complete blocks, never restore an old main.js over another patch.
+    $hooks = Get-MainHooks "`n"
+    $installPattern = '(?m)^' + [regex]::Escape($hooks.Install).Replace('\n', '\r?\n')
+    $attachPattern = '(?m)^' + [regex]::Escape($hooks.Attach).Replace('\n', '\r?\n')
+    $install = Find-UniqueMatch $Text $installPattern 'HoldKeys install block'
+    $attach = Find-UniqueMatch $Text $attachPattern 'HoldKeys attach block'
+    if ($install.Index -ge $attach.Index) { throw 'Invalid HoldKeys hook order.' }
+    $clean = $Text.Remove($attach.Index, $attach.Length).Remove($install.Index, $install.Length)
+    if ($clean -match 'hold-keys|holdKeysMain|AD-HOLDKEYS-MOD' -or $clean -cnotmatch 'function\s+createWindow\s*\(') {
+        throw 'Unrecognized or incomplete HoldKeys hooks in main.js.'
     }
+    return $clean
+}
 
-    $requirePattern = [regex]::Escape($requireHook) +
-        "\r?\n\r?\napp\.commandLine\.appendSwitch\('disable-background-timer-throttling'\)\r?\n" +
-        "app\.commandLine\.appendSwitch\('disable-renderer-backgrounding'\)\r?\n" +
-        "app\.commandLine\.appendSwitch\('disable-backgrounding-occluded-windows'\)\r?\n" +
-        "holdKeysMain\.install\(\)\r?\n"
-    $Text = [regex]::Replace($Text, $requirePattern, "")
-    $Text = [regex]::Replace($Text, "[ \t]*holdKeysMain\.attachWindow\(mainWindow\)\r?\n\r?\n", "")
-
-    if ($Text.Contains("hold-keys")) { throw "HoldKeys remnants remain in main.js after stripping." }
-    if (-not $Text.Contains("function createWindow")) { throw "Stripped main.js failed a sanity check." }
-    return $Text
+function Get-IndexAnchors {
+    param([string]$Html)
+    $compat = $Script:Manifest.compat
+    $js = Find-UniqueMatch $Html ([regex]::Escape($compat.scriptAnchor)) 'game script anchor in index.html'
+    $style = Find-UniqueMatch $Html ([regex]::Escape($compat.styleAnchor)) 'style anchor in index.html'
+    return [pscustomobject]@{ ScriptEnd = $js.Index + $js.Length; Style = $style.Index }
 }
 
 function ConvertTo-PatchedIndexText {
     param([Parameter(Mandatory = $true)][string]$Html)
-    if ($Html.Contains("AD-HOLDKEYS-MOD:")) { throw "index.html already contains a HoldKeys marker." }
-    if ($Html.Contains("js/hold-keys.js") -or $Html.Contains("stylesheets/hold-keys.css")) {
-        throw "index.html already references HoldKeys assets."
-    }
-
-    if ($Html.Contains("`r`n")) { $nl = "`r`n" } else { $nl = "`n" }
-    $markerComment = "  <!-- " + [string]$Script:Manifest.indexMarker + " -->"
-    $scriptAnchor = [string]$Script:Manifest.compat.scriptAnchor
-    if (-not $Html.Contains($scriptAnchor)) {
-        throw ("The game script anchor was not found in index.html: " + $scriptAnchor)
-    }
-    $Html = $Html.Replace($scriptAnchor, $scriptAnchor + $nl + $markerComment + $nl + "  " + [string]$Script:Manifest.compat.modScriptTag)
-
-    $styleAnchor = [string]$Script:Manifest.compat.styleAnchor
-    if (-not $Html.Contains($styleAnchor)) {
-        throw ("The style anchor was not found in index.html: " + $styleAnchor)
-    }
-    $Html = $Html.Replace($styleAnchor, "  " + [string]$Script:Manifest.compat.modStyleTag + $nl + $styleAnchor)
-    return $Html
+    if ($Html -match 'AD-HOLDKEYS-MOD|hold-keys') { throw 'Unexpected HoldKeys references in index.html.' }
+    $anchors = Get-IndexAnchors $Html
+    $nl = "`n"
+    if ($Html.Contains("`r`n")) { $nl = "`r`n" }
+    $scriptBlock = $nl + '  <!-- ' + $Script:Manifest.indexMarker + ' -->' + $nl + '  ' + $Script:Manifest.compat.modScriptTag
+    $styleBlock = '  ' + $Script:Manifest.compat.modStyleTag + $nl
+    if ($anchors.Style -lt $anchors.ScriptEnd) { return $Html.Insert($anchors.ScriptEnd, $scriptBlock).Insert($anchors.Style, $styleBlock) }
+    return $Html.Insert($anchors.Style, $styleBlock).Insert($anchors.ScriptEnd, $scriptBlock)
 }
 
-function ConvertTo-UpgradedIndexText {
-    param(
-        [Parameter(Mandatory = $true)][string]$Html,
-        [Parameter(Mandatory = $true)][string]$FromMarker
-    )
-    $oldComment = "<!-- " + $FromMarker + " -->"
-    $newComment = "<!-- " + [string]$Script:Manifest.indexMarker + " -->"
-    $count = [regex]::Matches($Html, [regex]::Escape($oldComment)).Count
-    if ($count -ne 1) {
-        throw ("Expected exactly one '{0}' comment in index.html, found {1}." -f $oldComment, $count)
-    }
-    return $Html.Replace($oldComment, $newComment)
+function Get-IndexMarker {
+    param([string]$Html)
+    if ($Html -notmatch 'AD-HOLDKEYS-MOD') { return $null }
+    $match = Find-UniqueMatch $Html '<!-- (AD-HOLDKEYS-MOD:[0-9]+\.[0-9]+\.[0-9]+) -->' 'HoldKeys marker comment'
+    $marker = $match.Groups[1].Value
+    if (-not $Script:PayloadByMarker.ContainsKey($marker)) { throw "Unknown HoldKeys version: $marker" }
+    return $marker
 }
 
 function ConvertTo-StrippedIndexText {
     param([Parameter(Mandatory = $true)][string]$Html)
-    $scriptPattern = '\r?\n[ \t]*<!-- AD-HOLDKEYS-MOD:[0-9.]+ -->\r?\n[ \t]*<script defer src="js/hold-keys\.js"></script>'
-    $linkPattern = '[ \t]*<link rel="stylesheet" type="text/css" href="stylesheets/hold-keys\.css">\r?\n'
-    $Html = [regex]::Replace($Html, $scriptPattern, "")
-    $Html = [regex]::Replace($Html, $linkPattern, "")
-    if ($Html.Contains("AD-HOLDKEYS-MOD:") -or $Html.Contains("hold-keys")) {
-        throw "Unrecognized HoldKeys remnants remain in index.html; refusing to finish the uninstall."
+    $marker = Get-IndexMarker $Html
+    $compat = $Script:Manifest.compat
+    # Reverse the inserted whitespace, even if one of the tags was removed.
+    $parts = @($compat.modScriptTag, $compat.modStyleTag)
+    if ($marker) { $parts += "<!-- $marker -->" }
+    foreach ($part in $parts) {
+        if (-not $Html.Contains($part)) { continue }
+        $tag = Find-UniqueMatch $Html ([regex]::Escape($part)) 'HoldKeys HTML fragment'
+        $start = $tag.Index
+        $length = $tag.Length
+        $before = $Html.Substring(0, $start)
+        $after = $Html.Substring($start + $length)
+        if ($before.LastIndexOf('<!--') -gt $before.LastIndexOf('-->') -or
+            $before.LastIndexOf('<') -gt $before.LastIndexOf('>') -or
+            $before.LastIndexOf('<script', [StringComparison]::OrdinalIgnoreCase) -gt $before.LastIndexOf('</script>', [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Nested HoldKeys HTML fragment.'
+        }
+        if ($part -ceq $compat.modStyleTag) {
+            $suffix = [regex]::Match($after, '\A\r?\n')
+            if ($before.EndsWith('  ') -and $suffix.Success) { $start -= 2; $length += 2 + $suffix.Length }
+        }
+        else {
+            $prefix = [regex]::Match($before, '\r?\n  \z')
+            if ($prefix.Success) { $start -= $prefix.Length; $length += $prefix.Length }
+        }
+        $Html = $Html.Remove($start, $length)
     }
+    if ($Html -match 'AD-HOLDKEYS-MOD|hold-keys') { throw 'Unknown HoldKeys remnants in index.html.' }
     return $Html
+}
+
+function Assert-KnownAssets {
+    param([string]$AsarPath, $Header, [string]$Marker, [string[]]$Entries)
+    $candidates = @($Script:PayloadByMarker.Keys)
+    if ($Marker) { $candidates = @($Marker) }
+    foreach ($path in $Entries) {
+        $entry = Get-AsarEntry $Header.Tree $path
+        Assert-PackedEntry $Header $entry $path
+        $sha = $null
+        $valid = @()
+        foreach ($candidate in $candidates) {
+            foreach ($item in $Script:PayloadByMarker[$candidate]) {
+                if ($item.archivePath -cne $path -or $entry.size -ne $item.size) { continue }
+                if (-not $sha) { $sha = Get-BytesSha256 (Read-AsarFileBytes $AsarPath $Header $path) }
+                if ($sha -eq $item.sha256) { $valid += $candidate }
+            }
+        }
+        if ($valid.Count -eq 0) { throw "Unknown, modified or mixed-version HoldKeys asset: $path" }
+        $candidates = $valid
+    }
+}
+
+function Get-ModFingerprint {
+    param([string]$AsarPath, [switch]$ForRemoval)
+    $header = Read-AsarHeader $AsarPath
+    $compat = $Script:Manifest.compat
+    foreach ($required in $compat.requiredEntries) {
+        $entry = Get-AsarEntry $header.Tree $required
+        Assert-PackedEntry $header $entry $required
+        if ($entry.size -eq 0) { throw "Empty required ASAR file: $required" }
+    }
+    $html = Read-AsarText $AsarPath $header 'AppFiles/index.html'
+    $main = Read-AsarText $AsarPath $header 'main.js'
+    $marker = Get-IndexMarker $html
+    $cleanHtml = ConvertTo-StrippedIndexText $html
+    $hooked = $main -match 'hold-keys|holdKeysMain|AD-HOLDKEYS-MOD'
+    $cleanMain = $main
+    if ($hooked) { $cleanMain = ConvertTo-OriginalMainJsText $main }
+    $entries = @()
+    foreach ($path in $Script:ModEntryPaths) {
+        if (Get-AsarEntry $header.Tree $path) { $entries += $path }
+    }
+    Assert-KnownAssets $AsarPath $header $marker $entries
+    $present = $hooked -or $entries.Count -gt 0 -or $html.Length -ne $cleanHtml.Length
+    $version = (Read-AsarText $AsarPath $header $Script:Manifest.game.versionFile).Trim().TrimStart([char]0xFEFF)
+    if (-not $ForRemoval) {
+        if ($version.StartsWith('{')) { $version = [string]($version | ConvertFrom-Json).version }
+        if ([string]::IsNullOrWhiteSpace($version)) { throw 'Missing game version.' }
+        $app = Read-AsarText $AsarPath $header 'AppFiles/js/app.js'
+        foreach ($signature in $compat.hotkeySignatures) {
+            if (-not $signature -or -not $app.Contains($signature)) { throw "Missing game hotkey signature: $signature" }
+        }
+        $null = Get-MainAnchors $cleanMain
+        $null = Get-IndexAnchors $cleanHtml
+        if ($present) {
+            if (-not $marker -or -not $hooked -or $entries.Count -ne 3 -or
+                -not $html.Contains($compat.modScriptTag) -or -not $html.Contains($compat.modStyleTag)) {
+                throw 'Incomplete HoldKeys installation. Run Uninstall to remove verified remnants first.'
+            }
+            $a = Get-MainAnchors $main
+            $b = Get-IndexAnchors $html
+            $installAt = $main.IndexOf('const holdKeysMain', [StringComparison]::Ordinal)
+            $attachAt = $main.IndexOf('  holdKeysMain.attachWindow', [StringComparison]::Ordinal)
+            $markerAt = $html.IndexOf($marker, [StringComparison]::Ordinal)
+            if ($installAt -lt $a.PathEnd -or $installAt -ge $a.Create -or $attachAt -le $a.Window -or $attachAt -ge $a.Load -or
+                $markerAt -lt $b.ScriptEnd -or $html.IndexOf($compat.modScriptTag, [StringComparison]::Ordinal) -le $markerAt -or
+                $html.IndexOf($compat.modStyleTag, [StringComparison]::Ordinal) -ge $b.Style) { throw 'Misplaced HoldKeys hooks or tags.' }
+        }
+    }
+    return [pscustomobject]@{
+        Marker = $marker; Present = $present; Entries = $entries; Main = $main; Html = $html
+        CleanMain = $cleanMain; CleanHtml = $cleanHtml; GameVersion = $version; ZhPatchPresent = $html.Contains('AD-ZH-CN-PATCH:')
+    }
+}
+
+function Get-PackedEntries {
+    param([object]$Files)
+    foreach ($property in $Files.PSObject.Properties) {
+        $entry = $property.Value
+        if ($entry.PSObject.Properties['files']) {
+            Get-PackedEntries -Files $entry.files
+        }
+        elseif (-not $entry.PSObject.Properties['link'] -and
+                -not ($entry.PSObject.Properties['unpacked'] -and $entry.unpacked)) {
+            $entry
+        }
+    }
 }
 
 function Build-AsarVariant {
@@ -617,548 +596,421 @@ function Build-AsarVariant {
         [Parameter(Mandatory = $true)][byte[]]$IndexBytes,
         [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$EntryUpdates
     )
-    Assert-PayloadIntegrity
     $header = Read-AsarHeader -Path $SourceAsar
-    $originalDataLength = [int64]$header.ArchiveLength - [int64]$header.DataOffset
-
-    $appendItems = New-Object Collections.ArrayList
-    [void]$appendItems.Add([pscustomobject]@{ ArchivePath = "AppFiles/index.html"; Bytes = $IndexBytes })
-    foreach ($update in $EntryUpdates) {
-        if ([bool]$update.Remove) {
-            Remove-AsarEntry -Tree $header.Tree -ArchivePath ([string]$update.ArchivePath)
+    $dataLength = $header.ArchiveLength - $header.DataOffset
+    $index = [pscustomobject]@{ ArchivePath = 'AppFiles/index.html'; Bytes = $IndexBytes; Remove = $false }
+    $updates = @($index) + $EntryUpdates
+    foreach ($update in $updates) {
+        $old = Get-AsarEntry -Tree $header.Tree -ArchivePath $update.ArchivePath
+        if ($old -and (-not $old.PSObject.Properties['offset'] -or $old.PSObject.Properties['integrity'])) {
+            throw "Unsupported ASAR entry for replacement: $($update.ArchivePath)"
         }
-        else {
-            [void]$appendItems.Add([pscustomobject]@{
-                ArchivePath = [string]$update.ArchivePath
-                Bytes = [byte[]]$update.Bytes
-            })
-        }
+        Remove-AsarEntry -Tree $header.Tree -ArchivePath $update.ArchivePath
     }
 
-    $nextOffset = $originalDataLength
-    foreach ($item in $appendItems) {
+    # Copy only referenced data. Coalesce adjacent files into one sequential read.
+    $ranges = New-Object Collections.ArrayList
+    $range = $null
+    $next = 0L
+    foreach ($entry in (Get-PackedEntries $header.Tree.files | Sort-Object { [long]$_.offset })) {
+        if ([string]$entry.offset -notmatch '^\d+$' -or [string]$entry.size -notmatch '^\d+$') {
+            throw 'Invalid packed ASAR entry.'
+        }
+        $offset = [long]$entry.offset
+        $size = [long]$entry.size
+        if ($size -gt $dataLength - $offset) { throw 'ASAR entry exceeds source data.' }
+        $entry.offset = $next.ToString([Globalization.CultureInfo]::InvariantCulture)
+        if ($size -eq 0) { continue }
+        if ($range -and $range.Offset + $range.Size -gt $offset) { throw 'Overlapping packed ASAR entries.' }
+        if (-not $range -or $range.Offset + $range.Size -ne $offset) {
+            $range = [pscustomobject]@{ Offset = $offset; Size = 0L }
+            [void]$ranges.Add($range)
+        }
+        $range.Size += $size
+        $next += $size
+    }
+    foreach ($update in $updates) {
+        if ($update.Remove) { continue }
         $entry = [pscustomobject]@{
-            size = [int64]$item.Bytes.LongLength
-            offset = $nextOffset.ToString([Globalization.CultureInfo]::InvariantCulture)
+            size = $update.Bytes.LongLength
+            offset = $next.ToString([Globalization.CultureInfo]::InvariantCulture)
         }
-        Set-AsarEntry -Tree $header.Tree -ArchivePath $item.ArchivePath -Entry $entry
-        $nextOffset += [int64]$item.Bytes.LongLength
+        Set-AsarEntry -Tree $header.Tree -ArchivePath $update.ArchivePath -Entry $entry
+        $next += $entry.size
     }
 
-    $headerJson = $header.Tree | ConvertTo-Json -Depth 100 -Compress
-    $headerBytes = $Script:Utf8.GetBytes($headerJson)
-    $paddedLength = [int](($headerBytes.Length + 3) -band -4)
-
-    $input = [IO.File]::Open($SourceAsar, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-    $output = [IO.File]::Open($OutputPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
-    $writer = New-Object IO.BinaryWriter($output, $Script:Utf8, $true)
+    $json = $header.Tree | ConvertTo-Json -Depth 100 -Compress
+    $bytes = $Script:Utf8.GetBytes($json)
+    $padded = ($bytes.Length + 3) -band -4
+    $source = [IO.File]::OpenRead($SourceAsar)
+    $output = $null
+    $writer = $null
     try {
+        $output = [IO.File]::Open($OutputPath, 'CreateNew', 'Write', 'None')
+        $writer = New-Object IO.BinaryWriter($output, $Script:Utf8, $true)
         $writer.Write([uint32]4)
-        $writer.Write([uint32](8 + $paddedLength))
-        $writer.Write([uint32](4 + $paddedLength))
-        $writer.Write([uint32]$headerBytes.Length)
-        $writer.Write($headerBytes)
-        if ($paddedLength -gt $headerBytes.Length) {
-            $writer.Write((New-Object byte[] ($paddedLength - $headerBytes.Length)))
-        }
+        $writer.Write([uint32](8 + $padded))
+        $writer.Write([uint32](4 + $padded))
+        $writer.Write([uint32]$bytes.Length)
+        $writer.Write($bytes)
+        if ($padded -gt $bytes.Length) { $writer.Write((New-Object byte[] ($padded - $bytes.Length))) }
         $writer.Flush()
-
-        $input.Position = [int64]$header.DataOffset
-        Copy-StreamRange -SourceStream $input -DestinationStream $output -Count $originalDataLength
-        foreach ($item in $appendItems) {
-            $output.Write($item.Bytes, 0, $item.Bytes.Length)
+        foreach ($range in $ranges) {
+            $source.Position = $header.DataOffset + $range.Offset
+            Copy-StreamRange -SourceStream $source -DestinationStream $output -Count $range.Size
         }
-        $output.Flush()
+        foreach ($update in $updates) {
+            if (-not $update.Remove) { $output.Write($update.Bytes, 0, $update.Bytes.Length) }
+        }
+        $output.Flush($true)
+        if ($output.Length -ne (16L + $padded + $next)) { throw 'Incomplete ASAR write.' }
     }
     finally {
-        $writer.Dispose()
-        $output.Dispose()
-        $input.Dispose()
+        if ($writer) { $writer.Dispose() }
+        if ($output) { $output.Dispose() }
+        $source.Dispose()
     }
 }
 
-function Assert-InstalledAsar {
-    param([Parameter(Mandatory = $true)][string]$Path)
-    $header = Read-AsarHeader -Path $Path
-    $requiredList = @(@($Script:Manifest.compat.requiredEntries) + $Script:ModEntryPaths)
-    foreach ($required in $requiredList) {
-        if (-not (Get-AsarEntry -Tree $header.Tree -ArchivePath ([string]$required))) {
-            throw "Generated ASAR is missing a required game file: $required"
-        }
-    }
-    $indexText = Read-AsarText -AsarPath $Path -Header $header -InternalPath "AppFiles/index.html"
-    if (-not $indexText.Contains([string]$Script:Manifest.indexMarker)) {
-        throw "Generated ASAR does not contain the mod marker."
-    }
-    if (-not $indexText.Contains("js/hold-keys.js") -or -not $indexText.Contains("stylesheets/hold-keys.css")) {
-        throw "Generated ASAR index does not reference the mod assets."
-    }
-    foreach ($payload in @($Script:Manifest.payload)) {
-        $entry = Get-AsarEntry -Tree $header.Tree -ArchivePath ([string]$payload.archivePath)
-        if (-not $entry -or [int64]$entry.size -ne [int64]$payload.size) {
-            throw "Generated ASAR has an invalid payload entry: $($payload.archivePath)"
-        }
-        $bytes = Read-AsarFileBytes -ArchivePath $Path -Header $header -InternalPath ([string]$payload.archivePath)
-        if ((Get-BytesSha256 -Bytes $bytes) -ne ([string]$payload.sha256).ToUpperInvariant()) {
-            throw "Generated ASAR failed payload verification: $($payload.archivePath)"
-        }
-    }
-    $mainText = Read-AsarText -AsarPath $Path -Header $header -InternalPath "main.js"
-    if (-not $mainText.Contains("holdKeysMain.install()") -or
-        -not $mainText.Contains("holdKeysMain.attachWindow(mainWindow)")) {
-        throw "Generated ASAR main.js does not contain the HoldKeys hooks."
-    }
+
+function Initialize-StatePaths {
+    param([string]$Root)
+    $Script:Root = Get-NormalizedFullPath $Root
+    $Script:AsarPath = Join-Path $Script:Root 'resources\app.asar'
+    $Script:RootKey = Get-BytesSha256 $Script:Utf8.GetBytes($Script:Root.ToUpperInvariant())
+    $Script:StateDirectory = Join-Path $Script:StateBaseDirectory $Script:RootKey
+    $Script:StatePath = Join-Path $Script:StateDirectory 'state.json'
+    $Script:BackupPath = Join-Path $Script:StateDirectory 'pre-install-app.asar.bak'
+    $Script:BackupDigestPath = $Script:BackupPath + '.sha256'
 }
 
-function Assert-StrippedAsar {
-    param([Parameter(Mandatory = $true)][string]$Path)
-    $header = Read-AsarHeader -Path $Path
-    foreach ($required in @($Script:Manifest.compat.requiredEntries)) {
-        if (-not (Get-AsarEntry -Tree $header.Tree -ArchivePath ([string]$required))) {
-            throw "Stripped ASAR is missing a required game file: $required"
-        }
+function Get-FileDigest {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -ErrorAction Stop)) { return $null }
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Expected a regular file: $Path"
     }
-    foreach ($entryPath in $Script:ModEntryPaths) {
-        if (Get-AsarEntry -Tree $header.Tree -ArchivePath $entryPath) {
-            throw "Stripped ASAR still contains a mod entry: $entryPath"
-        }
+    return Get-Sha256 $Path
+}
+
+function Get-BackupDigest {
+    # A backup has its own durable digest; never validate it against the
+    # current (possibly patched/updated) game or bless arbitrary existing bytes.
+    $actual = Get-FileDigest $Script:BackupPath
+    $sidecar = Get-FileDigest $Script:BackupDigestPath
+    if (-not $actual -and -not $sidecar) { return $null }
+    if (-not $actual -or -not $sidecar -or
+        [IO.File]::ReadAllText($Script:BackupDigestPath, $Script:Utf8).Trim() -ne $actual) {
+        throw "Missing or corrupt safety backup or digest: $Script:BackupPath"
     }
-    $indexText = Read-AsarText -AsarPath $Path -Header $header -InternalPath "AppFiles/index.html"
-    if ($indexText.Contains("AD-HOLDKEYS-MOD:") -or $indexText.Contains("hold-keys")) {
-        throw "Stripped ASAR still contains HoldKeys references in index.html."
+    return $actual
+}
+
+function Publish-ImmutableFile {
+    param([string]$Path, [string]$Digest, [byte[]]$Bytes, [string]$Source)
+    $existing = Get-FileDigest $Path
+    if ($existing) {
+        if ($existing -ne $Digest) { throw "Refusing to overwrite damaged state object: $Path" }
+        return
     }
-    $mainText = Read-AsarText -AsarPath $Path -Header $header -InternalPath "main.js"
-    if ($mainText.Contains("hold-keys")) {
-        throw "Stripped ASAR still contains HoldKeys hooks in main.js."
+    $temp = Join-Path $Script:StateDirectory ('.' + [Guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        if ($Source) { Copy-FileBytes -Source $Source -Destination $temp }
+        else { [IO.File]::WriteAllBytes($temp, $Bytes) }
+        if ((Get-Sha256 $temp) -ne $Digest) { throw "Failed to verify staged file: $Path" }
+        [IO.File]::Move($temp, $Path)
     }
+    finally { Remove-TemporaryFile $temp }
 }
 
 function New-SafetyBackup {
-    param([Parameter(Mandatory = $true)][string]$AsarPath)
-    if (Test-Path -LiteralPath $Script:SafetyBackupPath -PathType Leaf) {
-        Write-Step "A safety backup of a previous app.asar already exists: $Script:SafetyBackupPath"
-        return
-    }
-    if (-not (Test-Path -LiteralPath $Script:StateDirectory -PathType Container)) {
-        New-Item -ItemType Directory -Path $Script:StateDirectory -Force | Out-Null
-    }
-    Write-Step "Creating a one-time full backup of the current app.asar..."
-    $sourceHash = Get-Sha256 -Path $AsarPath
-    Copy-FileBytes -Source $AsarPath -Destination $Script:SafetyBackupPath
-    if ((Get-Sha256 -Path $Script:SafetyBackupPath) -ne $sourceHash) {
-        throw "Safety backup failed SHA-256 verification."
-    }
-}
-
-function Write-StateOriginalMain {
-    param([Parameter(Mandatory = $true)][string]$OriginalText)
-    if ($OriginalText.Contains("hold-keys")) {
-        throw "Refusing to store a main.js copy that still contains HoldKeys hooks."
-    }
-    if (-not (Test-Path -LiteralPath $Script:StateDirectory -PathType Container)) {
-        New-Item -ItemType Directory -Path $Script:StateDirectory -Force | Out-Null
-    }
-    [IO.File]::WriteAllText($Script:StateOriginalMainPath, $OriginalText, $Script:Utf8)
-    return (Get-Sha256 -Path $Script:StateOriginalMainPath)
-}
-
-function Write-ModState {
-    param(
-        [Parameter(Mandatory = $true)][string]$ResolvedGameRoot,
-        [Parameter(Mandatory = $true)][string]$AsarPath,
-        [Parameter(Mandatory = $true)][string]$IndexStyle,
-        [AllowNull()][string]$OriginalMainSha256,
-        [Parameter(Mandatory = $true)][string]$Status
-    )
-    $existing = Get-ExistingState
-    $installedAt = [DateTime]::UtcNow.ToString("o")
-    if ($existing -and $existing.PSObject.Properties["installedAt"] -and $existing.installedAt) {
-        $installedAt = [string]$existing.installedAt
-    }
-    $state = [pscustomobject]@{
-        schemaVersion = 2
-        modVersion = [string]$Script:Manifest.modVersion
-        gameRoot = $ResolvedGameRoot
-        asarPath = $AsarPath
-        indexMarker = [string]$Script:Manifest.indexMarker
-        indexStyle = $IndexStyle
-        originalMainSha256 = $OriginalMainSha256
-        status = $Status
-        installedAt = $installedAt
-        updatedAt = [DateTime]::UtcNow.ToString("o")
-    }
-    Write-JsonFileAtomic -Value $state -Path $Script:StatePath
-    return $state
-}
-
-function Install-AlreadyCurrent {
-    param(
-        [Parameter(Mandatory = $true)][string]$ResolvedGameRoot,
-        [Parameter(Mandatory = $true)][string]$AsarPath,
-        [Parameter(Mandatory = $true)][object]$Fingerprint
-    )
-    $mismatches = @(Get-PayloadMismatches -AsarPath $AsarPath -Header $Fingerprint.Header)
-    if ($mismatches.Count -gt 0) {
-        throw ("This HoldKeys version is installed, but these entries do not match the manifest: " +
-            ($mismatches -join ", ") + ". Run the uninstaller first.")
-    }
-    if (-not $Fingerprint.MainJsModded) {
-        throw "index.html has the current marker, but main.js is missing the HoldKeys hooks. Run the uninstaller first."
-    }
-    $existing = Get-ExistingState
-    $indexStyle = "unknown"
-    if ($existing -and $existing.PSObject.Properties["indexStyle"] -and $existing.indexStyle) {
-        $indexStyle = [string]$existing.indexStyle
-    }
-    $originalMainSha = $null
-    if ((Test-Path -LiteralPath $Script:StateOriginalMainPath -PathType Leaf) -and
-        $existing -and $existing.PSObject.Properties["originalMainSha256"] -and $existing.originalMainSha256) {
-        if ((Get-Sha256 -Path $Script:StateOriginalMainPath) -eq ([string]$existing.originalMainSha256).ToUpperInvariant()) {
-            $originalMainSha = [string]$existing.originalMainSha256
-        }
-    }
-    Write-ModState -ResolvedGameRoot $ResolvedGameRoot -AsarPath $AsarPath -IndexStyle $indexStyle -OriginalMainSha256 $originalMainSha -Status "installed"
-    Write-Step "The HoldKeys mod is already installed at this version."
-}
-
-function Install-Upgrade {
-    param(
-        [Parameter(Mandatory = $true)][string]$ResolvedGameRoot,
-        [Parameter(Mandatory = $true)][string]$AsarPath,
-        [Parameter(Mandatory = $true)][object]$Fingerprint
-    )
-    Write-Step ("Upgrading in place from {0} to {1}..." -f $Fingerprint.Marker, $Script:Manifest.indexMarker)
-
-    foreach ($entryPath in $Script:ModEntryPaths) {
-        if (-not (Get-AsarEntry -Tree $Fingerprint.Header.Tree -ArchivePath $entryPath)) {
-            throw "Cannot upgrade: existing mod entry is missing: $entryPath"
-        }
-    }
-    if (-not $Fingerprint.MainJsModded) {
-        throw "Cannot upgrade: main.js is missing the HoldKeys hooks."
-    }
-
-    New-SafetyBackup -AsarPath $AsarPath
-
-    $indexText = Read-AsarText -AsarPath $AsarPath -Header $Fingerprint.Header -InternalPath "AppFiles/index.html"
-    $upgradedIndexText = ConvertTo-UpgradedIndexText -Html $indexText -FromMarker ([string]$Fingerprint.Marker)
-
-    $mainText = Read-AsarText -AsarPath $AsarPath -Header $Fingerprint.Header -InternalPath "main.js"
-    $originalMainSha = $null
+    param([string]$SourceHash)
+    $existing = Get-BackupDigest
+    if ($existing) { return $existing }
+    Publish-ImmutableFile -Path $Script:BackupPath -Digest $SourceHash -Source $Script:AsarPath
     try {
-        if ($mainText.Contains("hold-keys-main")) {
-            $originalMainText = ConvertTo-OriginalMainJsText -Text $mainText
-        }
-        else {
-            $originalMainText = $mainText
-        }
-        $originalMainSha = Write-StateOriginalMain -OriginalText $originalMainText
+        $bytes = $Script:Utf8.GetBytes($SourceHash)
+        Publish-ImmutableFile -Path $Script:BackupDigestPath -Digest (Get-BytesSha256 $bytes) -Bytes $bytes
     }
     catch {
-        Write-Warning-Step ("Could not pre-compute an original main.js copy for future uninstalls: {0}" -f $_.Exception.Message)
+        Remove-TemporaryFile $Script:BackupPath
+        throw
     }
-
-    $updates = @(
-        [pscustomobject]@{ ArchivePath = "AppFiles/js/hold-keys.js"; Bytes = (Get-VerifiedPayloadBytes -ArchivePath "AppFiles/js/hold-keys.js"); Remove = $false },
-        [pscustomobject]@{ ArchivePath = "AppFiles/stylesheets/hold-keys.css"; Bytes = (Get-VerifiedPayloadBytes -ArchivePath "AppFiles/stylesheets/hold-keys.css"); Remove = $false }
-    )
-
-    $resources = Split-Path -Parent $AsarPath
-    $temporary = Join-Path $resources (".app.asar.holdkeys.{0}.tmp" -f [Guid]::NewGuid().ToString("N"))
-    try {
-        Write-Step "Building the upgraded app.asar..."
-        Build-AsarVariant -SourceAsar $AsarPath -OutputPath $temporary -IndexBytes $Script:Utf8.GetBytes($upgradedIndexText) -EntryUpdates $updates
-        Assert-InstalledAsar -Path $temporary
-        $patchedHash = Get-Sha256 -Path $temporary
-        [void](Write-ModState -ResolvedGameRoot $ResolvedGameRoot -AsarPath $AsarPath -IndexStyle "upgraded" -OriginalMainSha256 $originalMainSha -Status "installing")
-
-        Write-Step "Installing the upgraded app.asar..."
-        Replace-FileAtomically -Replacement $temporary -Destination $AsarPath
-        if ((Get-Sha256 -Path $AsarPath) -ne $patchedHash) {
-            throw "Installed app.asar failed final SHA-256 verification."
-        }
-        [void](Write-ModState -ResolvedGameRoot $ResolvedGameRoot -AsarPath $AsarPath -IndexStyle "upgraded" -OriginalMainSha256 $originalMainSha -Status "installed")
-        Write-Step ("Upgrade complete. Start the game and use F6/F7/F8/F9/F11/F12, or the on-screen panel.")
-    }
-    finally {
-        if (Test-Path -LiteralPath $temporary -PathType Leaf) {
-            Remove-Item -LiteralPath $temporary -Force
-        }
-    }
+    return Get-BackupDigest
 }
 
-function Install-Fresh {
-    param(
-        [Parameter(Mandatory = $true)][string]$ResolvedGameRoot,
-        [Parameter(Mandatory = $true)][string]$AsarPath,
-        [Parameter(Mandatory = $true)][object]$Fingerprint
-    )
-    Write-Step "Installing fresh (feature-based compatibility check)..."
-
-    if ($Fingerprint.MissingHotkeySignatures.Count -gt 0) {
-        throw ("This game build does not expose the required hotkey bindings " +
-                "(missing in AppFiles/js/app.js: " + ($Fingerprint.MissingHotkeySignatures -join ", ") + ").")
-    }
-    $expectedVersion = [string]$Script:Manifest.game.expectedVersion
-    if ($Fingerprint.GameVersion -and $Fingerprint.GameVersion -ne $expectedVersion) {
-        Write-Warning-Step ("Game version {0} differs from the tested version {1}; continuing because all structural checks passed." -f $Fingerprint.GameVersion, $expectedVersion)
-    }
-
-    New-SafetyBackup -AsarPath $AsarPath
-
-    $mainText = Read-AsarText -AsarPath $AsarPath -Header $Fingerprint.Header -InternalPath "main.js"
-    if ($mainText.Contains("hold-keys-main")) {
-        throw "main.js already contains HoldKeys hooks. Run the uninstaller first."
-    }
-    $moddedMainText = ConvertTo-ModdedMainJsText -Text $mainText
-
-    $indexText = Read-AsarText -AsarPath $AsarPath -Header $Fingerprint.Header -InternalPath "AppFiles/index.html"
-    if ($indexText.Contains("js/hold-keys.js") -or $indexText.Contains("stylesheets/hold-keys.css")) {
-        throw "index.html already references HoldKeys assets. Run the uninstaller first."
-    }
-    $patchedIndexText = ConvertTo-PatchedIndexText -Html $indexText
-
-    $originalMainSha = Write-StateOriginalMain -OriginalText $mainText
-
-    $updates = @(
-        [pscustomobject]@{ ArchivePath = "main.js"; Bytes = $Script:Utf8.GetBytes($moddedMainText); Remove = $false },
-        [pscustomobject]@{ ArchivePath = "AppFiles/js/hold-keys-main.js"; Bytes = (Get-VerifiedPayloadBytes -ArchivePath "AppFiles/js/hold-keys-main.js"); Remove = $false },
-        [pscustomobject]@{ ArchivePath = "AppFiles/js/hold-keys.js"; Bytes = (Get-VerifiedPayloadBytes -ArchivePath "AppFiles/js/hold-keys.js"); Remove = $false },
-        [pscustomobject]@{ ArchivePath = "AppFiles/stylesheets/hold-keys.css"; Bytes = (Get-VerifiedPayloadBytes -ArchivePath "AppFiles/stylesheets/hold-keys.css"); Remove = $false }
-    )
-
-    $resources = Split-Path -Parent $AsarPath
-    $temporary = Join-Path $resources (".app.asar.holdkeys.{0}.tmp" -f [Guid]::NewGuid().ToString("N"))
-    try {
-        Write-Step "Building the patched app.asar..."
-        Build-AsarVariant -SourceAsar $AsarPath -OutputPath $temporary -IndexBytes $Script:Utf8.GetBytes($patchedIndexText) -EntryUpdates $updates
-        Assert-InstalledAsar -Path $temporary
-        $patchedHash = Get-Sha256 -Path $temporary
-        [void](Write-ModState -ResolvedGameRoot $ResolvedGameRoot -AsarPath $AsarPath -IndexStyle "anchor" -OriginalMainSha256 $originalMainSha -Status "installing")
-
-        Write-Step "Installing the patched app.asar..."
-        Replace-FileAtomically -Replacement $temporary -Destination $AsarPath
-        if ((Get-Sha256 -Path $AsarPath) -ne $patchedHash) {
-            throw "Installed app.asar failed final SHA-256 verification."
-        }
-        [void](Write-ModState -ResolvedGameRoot $ResolvedGameRoot -AsarPath $AsarPath -IndexStyle "anchor" -OriginalMainSha256 $originalMainSha -Status "installed")
-        Write-Step ("Installed successfully. Start the game and use F6/F7/F8/F9/F11/F12, or the on-screen panel.")
-    }
-    finally {
-        if (Test-Path -LiteralPath $temporary -PathType Leaf) {
-            Remove-Item -LiteralPath $temporary -Force
-        }
-    }
+function Test-StateOwner {
+    param($State)
+    return ($State.gameRoot -is [string] -and $State.asarPath -is [string] -and
+        [IO.Path]::IsPathRooted($State.gameRoot) -and [IO.Path]::IsPathRooted($State.asarPath) -and
+        [string]::Equals((Get-NormalizedFullPath $State.gameRoot), $Script:Root, [StringComparison]::OrdinalIgnoreCase) -and
+        [string]::Equals((Get-NormalizedFullPath $State.asarPath), $Script:AsarPath, [StringComparison]::OrdinalIgnoreCase))
 }
 
-function Install-HoldKeys {
-    param([Parameter(Mandatory = $true)][string]$ResolvedGameRoot)
-    Assert-GameNotRunning
-
-    $asarPath = Join-Path $ResolvedGameRoot "resources\app.asar"
-    $fingerprint = Get-ModFingerprint -AsarPath $asarPath
-
-    $patchState = "with the Chinese patch"
-    if (-not $fingerprint.ZhPatchPresent) { $patchState = "without the Chinese patch" }
-    $versionText = "?"
-    if ($fingerprint.GameVersion) { $versionText = $fingerprint.GameVersion }
-    Write-Step ("Detected game version {0} ({1}); mod marker '{2}'." -f $versionText, $patchState, $(if ($fingerprint.Marker) { $fingerprint.Marker } else { "none" }))
-
-    if ($fingerprint.MissingRequired.Count -gt 0) {
-        throw ("This does not look like a supported Antimatter Dimensions installation. Missing: " +
-            ($fingerprint.MissingRequired -join ", "))
-    }
-
-    if ($fingerprint.Marker -eq [string]$Script:Manifest.indexMarker) {
-        Install-AlreadyCurrent -ResolvedGameRoot $ResolvedGameRoot -AsarPath $asarPath -Fingerprint $fingerprint
-        return
-    }
-
-    if ($fingerprint.Marker) {
-        if (@($Script:Manifest.upgrade.knownMarkers) -notcontains [string]$fingerprint.Marker) {
-            throw ("Detected an unrecognized HoldKeys installation ({0}). Run its own uninstaller first." -f $fingerprint.Marker)
+function Get-ExistingState {
+    param([string]$CleanMainHash)
+    $backup = Get-BackupDigest
+    $stateHash = Get-FileDigest $Script:StatePath
+    $record = [pscustomobject]@{ StateHash = $stateHash; Backup = $backup; Previous = $null; Legacy = $false }
+    if ($stateHash) {
+        $state = Read-JsonFile $Script:StatePath
+        if (-not $state -or $state.schemaVersion -ne 2 -or -not (Test-StateOwner $state) -or
+            $state.status -cnotin @('installed','uninstalled') -or $state.indexMarker -cne ('AD-HOLDKEYS-MOD:' + $state.modVersion) -or
+            -not $Script:PayloadByMarker.ContainsKey($state.indexMarker) -or -not $state.installedAt -or -not $state.updatedAt -or
+            $state.indexStyle -cnotin @('anchor','upgraded','stripped') -or -not $backup -or $state.backupSha256 -ne $backup -or
+            $state.originalMainSha256 -notmatch '\A[0-9A-Fa-f]{64}\z' -or $state.mainSha256 -notmatch '\A[0-9A-Fa-f]{64}\z' -or
+            $state.originalMainObject -cne ('original-main-' + $state.originalMainSha256 + '.js')) {
+            throw "Invalid, foreign or incomplete state: $Script:StatePath"
         }
-        Install-Upgrade -ResolvedGameRoot $ResolvedGameRoot -AsarPath $asarPath -Fingerprint $fingerprint
-        return
+        $objectPath = Join-Path $Script:StateDirectory $state.originalMainObject
+        if ((Get-FileDigest $objectPath) -ne $state.originalMainSha256) { throw "Corrupt state original: $objectPath" }
+        $record.Previous = $state
     }
-
-    if ($fingerprint.ModEntries.Count -gt 0 -or $fingerprint.MainJsModded) {
-        throw "HoldKeys remnants were found without an index marker. Run Uninstall-HoldKeys.cmd to clean up first."
-    }
-
-    Install-Fresh -ResolvedGameRoot $ResolvedGameRoot -AsarPath $asarPath -Fingerprint $fingerprint
-}
-
-function Uninstall-HoldKeys {
-    param([Parameter(Mandatory = $true)][string]$ResolvedGameRoot)
-    $asarPath = Join-Path $ResolvedGameRoot "resources\app.asar"
-    $fingerprint = Get-ModFingerprint -AsarPath $asarPath
-
-    if ($fingerprint.MissingRequired.Count -gt 0) {
-        throw ("Refusing to operate on an unrecognized installation. Missing: " +
-            ($fingerprint.MissingRequired -join ", "))
-    }
-
-    if (-not $fingerprint.Marker -and $fingerprint.ModEntries.Count -eq 0 -and -not $fingerprint.MainJsModded) {
-        Write-Step "HoldKeys is not installed; nothing needs to be removed."
-        $state = Get-ExistingState
-        if ($state) {
-            $previousStyle = "unknown"
-            if ($state.PSObject.Properties["indexStyle"] -and $state.indexStyle) { $previousStyle = [string]$state.indexStyle }
-            $previousMainSha = $null
-            if ($state.PSObject.Properties["originalMainSha256"] -and $state.originalMainSha256) { $previousMainSha = [string]$state.originalMainSha256 }
-            [void](Write-ModState -ResolvedGameRoot $ResolvedGameRoot -AsarPath $asarPath -IndexStyle $previousStyle -OriginalMainSha256 $previousMainSha -Status "uninstalled")
-        }
-        return
-    }
-
-    Assert-GameNotRunning
-    Write-Step "Removing HoldKeys (surgical uninstall)..."
-
-    $indexText = Read-AsarText -AsarPath $asarPath -Header $Fingerprint.Header -InternalPath "AppFiles/index.html"
-    $strippedIndexText = ConvertTo-StrippedIndexText -Html $indexText
-
-    $mainBytes = $null
-    if ($fingerprint.MainJsModded) {
-        $restoredBytes = $null
-        $state = Get-ExistingState
-        if ((Test-Path -LiteralPath $Script:StateOriginalMainPath -PathType Leaf) -and
-            $state -and $state.PSObject.Properties["originalMainSha256"] -and $state.originalMainSha256) {
-            if ((Get-Sha256 -Path $Script:StateOriginalMainPath) -eq ([string]$state.originalMainSha256).ToUpperInvariant()) {
-                $restoredBytes = [IO.File]::ReadAllBytes($Script:StateOriginalMainPath)
-                Write-Step "Restoring main.js from the state backup."
-            }
-            else {
-                Write-Warning-Step "The state main.js backup failed verification; falling back to pattern stripping."
-            }
-        }
-        if (-not $restoredBytes) {
+    else {
+        # The shared, unscoped state is read-only. Neither it nor its old
+        # undigested full backup can authorize replacing any game bytes.
+        $legacyPath = Join-Path $Script:StateBaseDirectory 'state.json'
+        if (Test-Path -LiteralPath $legacyPath) {
             try {
-                $mainText = Read-AsarText -AsarPath $asarPath -Header $Fingerprint.Header -InternalPath "main.js"
-                $restoredBytes = $Script:Utf8.GetBytes((ConvertTo-OriginalMainJsText -Text $mainText))
-                Write-Step "Restoring main.js by stripping the HoldKeys hooks."
+                $legacy = Read-JsonFile $legacyPath
+                if ((Test-StateOwner $legacy) -and $legacy.schemaVersion -eq 2 -and $legacy.status -ceq 'installed' -and
+                    $legacy.indexMarker -ceq ('AD-HOLDKEYS-MOD:' + $legacy.modVersion) -and $Script:PayloadByMarker.ContainsKey($legacy.indexMarker) -and
+                    $legacy.installedAt -and $legacy.originalMainSha256 -eq $CleanMainHash -and
+                    (Get-FileDigest (Join-Path $Script:StateBaseDirectory 'original-main.js')) -eq $CleanMainHash) {
+                    $record.Previous = $legacy
+                    $record.Legacy = $true
+                }
             }
-            catch {
-                Write-Warning-Step ("Pattern stripping failed ({0}); using the bundled original main.js." -f $_.Exception.Message)
-            }
+            catch { Write-Warning-Step 'Ignoring unreadable legacy state; it will not be overwritten.' }
         }
-        if (-not $restoredBytes) {
-            $restoredBytes = Get-VerifiedOriginalMainBytes
-        }
-        $mainBytes = $restoredBytes
     }
-    else {
-        $mainBytes = Read-AsarFileBytes -ArchivePath $asarPath -Header $Fingerprint.Header -InternalPath "main.js"
+    return $record
+}
+
+function New-ModState {
+    param($Record, [string]$Style, [string]$CleanMain, [string]$FinalMain, [string]$SourceHash)
+    [void][IO.Directory]::CreateDirectory($Script:StateDirectory)
+    $original = $Script:Utf8.GetBytes($CleanMain)
+    $sha = Get-BytesSha256 $original
+    $name = "original-main-$sha.js"
+    Publish-ImmutableFile -Path (Join-Path $Script:StateDirectory $name) -Digest $sha -Bytes $original
+    $backup = New-SafetyBackup $SourceHash
+    if ($Record.Backup -and $Record.Backup -ne $backup) { throw 'Safety backup changed during preparation.' }
+    $now = [DateTime]::UtcNow.ToString('o')
+    $installed = $now
+    if ($Record.Previous -and $Record.Previous.status -ceq 'installed') {
+        $installed = $Record.Previous.installedAt
+        if ($installed -is [DateTime]) { $installed = $installed.ToUniversalTime().ToString('o') }
     }
-
-    $updates = @(
-        [pscustomobject]@{ ArchivePath = "main.js"; Bytes = $mainBytes; Remove = $false },
-        [pscustomobject]@{ ArchivePath = "AppFiles/js/hold-keys-main.js"; Bytes = $null; Remove = $true },
-        [pscustomobject]@{ ArchivePath = "AppFiles/js/hold-keys.js"; Bytes = $null; Remove = $true },
-        [pscustomobject]@{ ArchivePath = "AppFiles/stylesheets/hold-keys.css"; Bytes = $null; Remove = $true }
-    )
-
-    $resources = Split-Path -Parent $asarPath
-    $temporary = Join-Path $resources (".app.asar.holdkeys-restore.{0}.tmp" -f [Guid]::NewGuid().ToString("N"))
-    try {
-        Write-Step "Building the cleaned app.asar..."
-        Build-AsarVariant -SourceAsar $asarPath -OutputPath $temporary -IndexBytes $Script:Utf8.GetBytes($strippedIndexText) -EntryUpdates $updates
-        Assert-StrippedAsar -Path $temporary
-        $cleanHash = Get-Sha256 -Path $temporary
-        [void](Write-ModState -ResolvedGameRoot $ResolvedGameRoot -AsarPath $asarPath -IndexStyle "stripped" -OriginalMainSha256 $null -Status "uninstalling")
-
-        Write-Step "Installing the cleaned app.asar..."
-        Replace-FileAtomically -Replacement $temporary -Destination $asarPath
-        if ((Get-Sha256 -Path $asarPath) -ne $cleanHash) {
-            throw "Restored app.asar failed final SHA-256 verification."
-        }
-        [void](Write-ModState -ResolvedGameRoot $ResolvedGameRoot -AsarPath $asarPath -IndexStyle "stripped" -OriginalMainSha256 $null -Status "uninstalled")
-        Write-Step "HoldKeys was removed completely."
-    }
-    finally {
-        if (Test-Path -LiteralPath $temporary -PathType Leaf) {
-            Remove-Item -LiteralPath $temporary -Force
-        }
+    return [pscustomobject]@{
+        schemaVersion = 2
+        modVersion = $Script:Manifest.modVersion
+        gameRoot = $Script:Root
+        asarPath = $Script:AsarPath
+        indexMarker = $Script:Manifest.indexMarker
+        indexStyle = $Style
+        originalMainSha256 = $sha
+        originalMainObject = $name
+        mainSha256 = Get-BytesSha256 $Script:Utf8.GetBytes($FinalMain)
+        backupSha256 = $backup
+        status = $(if ($Style -ceq 'stripped') { 'uninstalled' } else { 'installed' })
+        installedAt = $installed
+        updatedAt = $now
     }
 }
 
-function Show-Status {
-    param([Parameter(Mandatory = $true)][string]$ResolvedGameRoot)
-    $asarPath = Join-Path $ResolvedGameRoot "resources\app.asar"
-    $fingerprint = Get-ModFingerprint -AsarPath $asarPath
-    $state = Get-ExistingState
-
-    Write-Host "Game root: $ResolvedGameRoot"
-    Write-Host "ASAR: $asarPath"
-    $versionText = "?"
-    if ($fingerprint.GameVersion) { $versionText = $fingerprint.GameVersion }
-    Write-Host ("Game version (version.txt): {0} (mod tested against {1})" -f $versionText, $Script:Manifest.game.expectedVersion)
-    $patchText = "not detected"
-    if ($fingerprint.ZhPatchPresent) { $patchText = "detected" }
-    Write-Host "Chinese patch (index marker): $patchText"
-    $markerText = "none"
-    if ($fingerprint.Marker) { $markerText = $fingerprint.Marker }
-    Write-Host "HoldKeys marker: $markerText"
-    Write-Host ("HoldKeys entries: {0}/3 present" -f $fingerprint.ModEntries.Count)
-    $hookText = "original"
-    if ($fingerprint.MainJsModded) { $hookText = "injected" }
-    Write-Host "main.js hooks: $hookText"
-    if ($fingerprint.MissingHotkeySignatures.Count -gt 0) {
-        Write-Host ("Hotkey signatures missing: " + ($fingerprint.MissingHotkeySignatures -join ", ")) -ForegroundColor Yellow
-    }
-    if ($state) {
-        Write-Host "State: $Script:StatePath"
-        $statusText = "unknown"
-        if ($state.PSObject.Properties["status"] -and $state.status) { $statusText = [string]$state.status }
-        $modVersionText = "?"
-        if ($state.PSObject.Properties["modVersion"] -and $state.modVersion) { $modVersionText = [string]$state.modVersion }
-        Write-Host ("Recorded status: {0} (mod {1})" -f $statusText, $modVersionText)
-    }
-    else {
-        Write-Host "State: not found"
-    }
-
-    if ($fingerprint.Marker -eq [string]$Script:Manifest.indexMarker) {
-        $mismatches = @(Get-PayloadMismatches -AsarPath $asarPath -Header $fingerprint.Header)
-        if ($mismatches.Count -eq 0 -and $fingerprint.MainJsModded -and $fingerprint.ModEntries.Count -eq 3) {
-            Write-Host ("Result: HoldKeys {0} is installed and intact." -f $Script:Manifest.modVersion)
+function Restore-TransactionFile {
+    param([string]$Path, [string]$Rollback, [string]$Previous, [string]$Expected, [bool]$Published)
+    $current = Get-FileDigest $Path
+    if ($Previous) {
+        if ($current -eq $Previous) { return }
+        if ((Get-FileDigest $Rollback) -ne $Previous) { throw "Rollback copy missing or changed: $Rollback" }
+        if ($current) {
+            $rejected = $Rollback + '.rejected'
+            [IO.File]::Replace($Rollback, $Path, $rejected, $true)
+            if ((Get-FileDigest $Path) -ne $Previous) { throw "Restored file failed verification: $Path" }
+            Remove-TemporaryFile $rejected
         }
         else {
-            Write-Host ("Result: HoldKeys marker matches this version, but these entries do not: " +
-                ($mismatches -join ", ") + ". Run Uninstall, then Install.") -ForegroundColor Yellow
+            [IO.File]::Move($Rollback, $Path)
+            if ((Get-FileDigest $Path) -ne $Previous) { throw "Restored file failed verification: $Path" }
         }
     }
-    elseif ($fingerprint.Marker) {
-        Write-Host ("Result: HoldKeys {0} is installed; run Install to upgrade to {1}." -f $fingerprint.Marker, $Script:Manifest.modVersion)
+    elseif ($Published -and $current) {
+        if ($current -ne $Expected) { throw "Cannot safely remove changed state: $Path" }
+        [IO.File]::Delete($Path)
     }
-    elseif ($fingerprint.ModEntries.Count -gt 0 -or $fingerprint.MainJsModded) {
-        Write-Host "Result: HoldKeys remnants were found without a marker. Run Uninstall to clean up." -ForegroundColor Yellow
+}
+
+function Invoke-AsarTransaction {
+    param([string]$Temporary, [string]$SourceHash, [string]$FinalHash, $Record, $State)
+    $id = [Guid]::NewGuid().ToString('N')
+    $stage = Join-Path $Script:StateDirectory ".$id.tmp"
+    $oldState = Join-Path $Script:StateDirectory ".$id.rollback"
+    $oldAsar = Join-Path (Split-Path -Parent $Script:AsarPath) ".ad-holdkeys-$id.rollback"
+    $archiveAttempted = $false
+    $stateAttempted = $false
+    $statePublished = $false
+    $cleanup = $false
+    try {
+        $bytes = $Script:Utf8.GetBytes(($State | ConvertTo-Json -Depth 10))
+        $stateHash = Get-BytesSha256 $bytes
+        [IO.File]::WriteAllBytes($stage, $bytes)
+        if ((Get-FileDigest $stage) -ne $stateHash) { throw 'Staged state failed verification.' }
+        Assert-GameNotRunning
+        if ((Get-FileDigest $Script:AsarPath) -ne $SourceHash -or (Get-FileDigest $Script:StatePath) -ne $Record.StateHash) {
+            throw 'Archive or state changed during preparation. Retry with the game closed.'
+        }
+        # Keep both old files until the live hashes and state references pass.
+        # No intermediate status and no non-atomic copy fallback.
+        if ($Temporary) {
+            $archiveAttempted = $true
+            [IO.File]::Replace($Temporary, $Script:AsarPath, $oldAsar, $true)
+            if ((Get-FileDigest $oldAsar) -ne $SourceHash -or (Get-FileDigest $Script:AsarPath) -ne $FinalHash) {
+                throw 'Replaced archive or rollback copy failed verification.'
+            }
+        }
+        $stateAttempted = $true
+        if ($Record.StateHash) {
+            [IO.File]::Replace($stage, $Script:StatePath, $oldState, $true)
+            if ((Get-FileDigest $oldState) -ne $Record.StateHash) { throw 'State changed during replacement.' }
+        }
+        else { [IO.File]::Move($stage, $Script:StatePath) }
+        $statePublished = $true
+        $check = Get-ExistingState $State.originalMainSha256
+        if ($check.StateHash -ne $stateHash) { throw 'Published state failed verification.' }
+        $cleanup = $true
+    }
+    catch {
+        $reason = $_.Exception.Message
+        $errors = @()
+        if ($stateAttempted) {
+            try { Restore-TransactionFile $Script:StatePath $oldState $Record.StateHash $stateHash $statePublished }
+            catch { $errors += $_.Exception.Message }
+        }
+        if ($archiveAttempted) {
+            try { Restore-TransactionFile $Script:AsarPath $oldAsar $SourceHash $FinalHash $true }
+            catch { $errors += $_.Exception.Message }
+        }
+        if ($errors.Count) {
+            throw "$reason Rollback incomplete: $($errors -join '; '). Preserve recovery files: $oldAsar ; $oldState"
+        }
+        $cleanup = $true
+        throw "Transaction aborted; original archive and state retained. $reason"
+    }
+    finally {
+        Remove-TemporaryFile $stage
+        if ($cleanup) {
+            Remove-TemporaryFile $oldAsar
+            Remove-TemporaryFile $oldState
+        }
+    }
+}
+
+function Invoke-HoldKeys {
+    $removing = $Action -eq 'Uninstall'
+    $checking = $Action -eq 'Check'
+    if (-not $checking) { Assert-GameNotRunning }
+    if (-not $checking -and -not $removing) { Assert-PayloadIntegrity }
+    $sourceHash = Get-FileDigest $Script:AsarPath
+    $fp = Get-ModFingerprint -AsarPath $Script:AsarPath -ForRemoval:$removing
+    $originalHash = Get-BytesSha256 $Script:Utf8.GetBytes($fp.CleanMain)
+    $record = Get-ExistingState $originalHash
+    Write-Step "Game root: $Script:Root"
+    Write-Step "Game version: $($fp.GameVersion); Chinese patch detected: $($fp.ZhPatchPresent)"
+    Write-Step "State: $Script:StatePath"
+    if ($record.Legacy) { Write-Step 'Verified matching legacy main.js and installation paths.' }
+    if ($record.Backup) { Write-Step "Verified backup: $Script:BackupPath" }
+    if ($fp.GameVersion -ne $Script:Manifest.game.expectedVersion -and -not $removing) {
+        Write-Warning-Step "Game version differs from tested version $($Script:Manifest.game.expectedVersion); structural checks passed."
+    }
+    $current = $fp.Marker -ceq $Script:Manifest.indexMarker
+    $style = 'anchor'
+    if ($removing) {
+        if (-not $fp.Present) { Write-Step 'HoldKeys is not installed; nothing to remove.'; return }
+        $style = 'stripped'
+        $html = $fp.CleanHtml
+        $main = $fp.CleanMain
+    }
+    elseif ($fp.Present) {
+        $style = 'upgraded'
+        $html = $fp.Html.Replace("<!-- $($fp.Marker) -->", "<!-- $($Script:Manifest.indexMarker) -->")
+        $main = $fp.Main
     }
     else {
-        Write-Host "Result: HoldKeys is NOT installed."
+        $html = ConvertTo-PatchedIndexText $fp.Html
+        $main = ConvertTo-ModdedMainJsText $fp.Main
+        if (-not [string]::Equals((ConvertTo-StrippedIndexText $html), $fp.Html, [StringComparison]::Ordinal) -or
+            -not [string]::Equals((ConvertTo-OriginalMainJsText $main), $fp.Main, [StringComparison]::Ordinal)) {
+            throw 'Hook injection is not byte-reversible on this game build.'
+        }
     }
+    if ($checking) {
+        if ((Get-FileDigest $Script:AsarPath) -ne $sourceHash) { throw 'Game archive changed during Check.' }
+        if ($current) { Write-Step "Result: HoldKeys $($Script:Manifest.modVersion) is installed and intact." }
+        elseif ($fp.Present) { Write-Step "Result: $($fp.Marker) verified. Run Install to upgrade." }
+        else { Write-Step 'Result: HoldKeys is NOT installed; game is compatible.' }
+        return
+    }
+    if ($current -and -not $removing -and $record.StateHash -and $record.Previous.status -ceq 'installed' -and
+        $record.Previous.indexMarker -ceq $fp.Marker -and $record.Previous.originalMainSha256 -eq $originalHash -and
+        $record.Previous.mainSha256 -eq (Get-BytesSha256 $Script:Utf8.GetBytes($main))) {
+        Write-Step 'HoldKeys is already installed and intact.'
+        return
+    }
+    $temporary = $null
+    $finalHash = $sourceHash
+    try {
+        if ($removing -or -not $current) {
+            $updates = @()
+            if (-not [string]::Equals($main, $fp.Main, [StringComparison]::Ordinal)) {
+                $updates += [pscustomobject]@{ ArchivePath = 'main.js'; Bytes = $Script:Utf8.GetBytes($main); Remove = $false }
+            }
+            foreach ($path in $Script:ModEntryPaths) {
+                if ($removing -and $fp.Entries -cnotcontains $path) { continue }
+                $bytes = $null
+                if (-not $removing) { $bytes = Get-VerifiedPayloadBytes $path }
+                $updates += [pscustomobject]@{ ArchivePath = $path; Bytes = $bytes; Remove = $removing }
+            }
+            $temporary = Join-Path (Split-Path -Parent $Script:AsarPath) ('.app.asar.holdkeys.' + [Guid]::NewGuid().ToString('N') + '.tmp')
+            Write-Step "Building and verifying app.asar ($style)..."
+            Build-AsarVariant -SourceAsar $Script:AsarPath -OutputPath $temporary -IndexBytes $Script:Utf8.GetBytes($html) -EntryUpdates $updates
+            $result = Get-ModFingerprint -AsarPath $temporary -ForRemoval:$removing
+            if (($removing -and $result.Present) -or (-not $removing -and $result.Marker -cne $Script:Manifest.indexMarker) -or
+                -not [string]::Equals($result.Html, $html, [StringComparison]::Ordinal) -or
+                -not [string]::Equals($result.Main, $main, [StringComparison]::Ordinal)) {
+                throw 'Generated ASAR failed final content checks.'
+            }
+            $finalHash = Get-Sha256 $temporary
+        }
+        $state = New-ModState $record $style $fp.CleanMain $main $sourceHash
+        Invoke-AsarTransaction $temporary $sourceHash $finalHash $record $state
+        Write-Step "HoldKeys $($state.status)."
+    }
+    finally { if ($temporary) { Remove-TemporaryFile $temporary } }
 }
 
 try {
     $Script:Manifest = Read-JsonFile -Path $Script:ManifestPath
-    if ([int]$Script:Manifest.schemaVersion -ne 2) {
-        throw "Unsupported mod manifest schema (expected 2)."
+    Initialize-Manifest
+    Initialize-StatePaths (Resolve-GameRoot -RequestedRoot $GameRoot)
+    $mutex = New-Object Threading.Mutex($false, ('Local\AD-HoldKeys-' + $Script:RootKey))
+    $owned = $false
+    try {
+        try { $owned = $mutex.WaitOne(0) }
+        catch [Threading.AbandonedMutexException] { $owned = $true }
+        if (-not $owned) { throw 'Another HoldKeys operation is in progress for this game directory.' }
+        Invoke-HoldKeys
     }
-    if (-not $Script:Manifest.modVersion) {
-        throw "Mod manifest is missing modVersion."
-    }
-    $resolvedGameRoot = Resolve-GameRoot -RequestedRoot $GameRoot
-    switch ($Action) {
-        "Install" { Install-HoldKeys -ResolvedGameRoot $resolvedGameRoot }
-        "Uninstall" { Uninstall-HoldKeys -ResolvedGameRoot $resolvedGameRoot }
-        "Check" { Show-Status -ResolvedGameRoot $resolvedGameRoot }
+    finally {
+        if ($owned) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
     }
     exit 0
 }
 catch {
     Write-Failure -Message $_.Exception.Message
-    if ($env:AD_HOLDKEYS_DEBUG -eq "1") {
-        Write-Host $_.ScriptStackTrace -ForegroundColor DarkGray
-    }
+    if ($env:AD_HOLDKEYS_DEBUG -eq '1') { Write-Host $_.ScriptStackTrace -ForegroundColor DarkGray }
     exit 1
 }

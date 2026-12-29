@@ -1,13 +1,13 @@
 @echo off
 setlocal
 chcp 936 >nul
-title Antimatter Dimensions HoldKeys - Uninstall
+title Antimatter Dimensions HoldKeys v1.3.1 - Uninstall
 
 if not exist "%~dp0Manage-HoldKeys.ps1" goto incomplete
 if not exist "%~dp0mod-manifest.json" goto incomplete
 
 echo 卸载前请完全退出《反物质维度》。
-echo 卸载器按 mod 注入痕迹做外科式清理，不依赖整包备份。
+echo 仅移除可确认的长按组件，无法识别时会停止并提示。
 echo.
 
 if "%~1"=="" (

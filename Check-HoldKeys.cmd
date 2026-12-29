@@ -1,7 +1,7 @@
 @echo off
 setlocal
 chcp 936 >nul
-title Antimatter Dimensions HoldKeys - Check
+title Antimatter Dimensions HoldKeys v1.3.1 - Check
 
 if not exist "%~dp0Manage-HoldKeys.ps1" goto incomplete
 if not exist "%~dp0mod-manifest.json" goto incomplete

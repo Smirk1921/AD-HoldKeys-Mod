@@ -1,10 +1,11 @@
 @echo off
 setlocal
 chcp 936 >nul
-title Antimatter Dimensions HoldKeys - Install
+title Antimatter Dimensions HoldKeys v1.3.1 - Install
 
 if not exist "%~dp0Manage-HoldKeys.ps1" goto incomplete
 if not exist "%~dp0mod-manifest.json" goto incomplete
+if not exist "%~dp0payload\hold-keys-main.js" goto incomplete
 if not exist "%~dp0payload\hold-keys.js" goto incomplete
 if not exist "%~dp0payload\hold-keys.css" goto incomplete
 if not exist "%~dp0payload\original-main.js" goto incomplete

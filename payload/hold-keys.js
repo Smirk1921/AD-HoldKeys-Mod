@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const MOD_VERSION = "1.3.0";
+  const MOD_VERSION = "1.3.1";
   const INSTALL_FLAG = "__AD_HOLDKEYS_INSTALLED__";
   const STORAGE_KEY = "ad-holdkeys-ui-v2";
   const LEGACY_STORAGE_KEYS = ["ad-holdkeys-ui-v1"];
@@ -74,7 +74,14 @@
 
   const definitionsById = new Map(keyDefinitions.map(definition => [definition.id, definition]));
   const definitionsByHotkey = new Map(keyDefinitions.map(definition => [definition.hotkeyCode, definition]));
+  // Intent survives a pause; only actually pressed keys need a keyup.
   const activeKeys = new Set();
+  const pressedKeys = new Set();
+  let restoreTask;
+  let pendingRRelease = false;
+  let lastHeartbeat = false;
+  let pauseReason = "";
+  let shuttingDown = false;
 
   let panel;
   let titleElement;
@@ -85,7 +92,8 @@
   let dragState;
   let resizeFrame;
   let ipcRenderer;
-  let suppressPersistence = false;
+  let retryTimer;
+  let restoreCancelled = false;
 
   function readUiState() {
     try {
@@ -122,20 +130,20 @@
   }
 
   function syncMainHeartbeat() {
-    if (!ipcRenderer || typeof ipcRenderer.send !== "function") return;
+    // Keep ticking through pauses and a blocked final R keyup, even when minimized.
+    const needed = !shuttingDown && (activeKeys.size > 0 || pendingRRelease);
+    if (needed === lastHeartbeat || !ipcRenderer || typeof ipcRenderer.send !== "function") return;
     try {
-      ipcRenderer.send("ad-holdkeys:heartbeat", activeKeys.size > 0);
+      ipcRenderer.send("ad-holdkeys:heartbeat", needed);
+      lastHeartbeat = needed;
     } catch {
-      // A renderer-only fallback keeps the original game repeat loop working.
+      // Leave the transition unsent so the next reconciliation can retry it.
     }
   }
 
   function dispatchHeartbeatPulse() {
-    for (const definition of keyDefinitions) {
-      if (!activeKeys.has(definition.id)) continue;
-      dispatchSyntheticKey(definition, "keyup");
-      dispatchSyntheticKey(definition, "keydown");
-    }
+    if (shuttingDown || (!activeKeys.size && !pendingRRelease)) return;
+    reconcileKeys(true);
   }
 
   function defineEventValue(event, name, value) {
@@ -161,31 +169,11 @@
       composed: true
     });
 
-    defineEventValue(event, "keyCode", definition.keyCode);
-    defineEventValue(event, "which", definition.keyCode);
-    defineEventValue(event, "charCode", type === "keypress" ? definition.keyCode : 0);
+    const charCode = type === "keypress" ? definition.key.charCodeAt(0) : 0;
+    defineEventValue(event, "keyCode", charCode || definition.keyCode);
+    defineEventValue(event, "which", charCode || definition.keyCode);
+    defineEventValue(event, "charCode", charCode);
     document.dispatchEvent(event);
-
-    // Mousetrap registers printable-character hotkeys bound without an
-    // explicit action under "keypress" (_pickBestAction), and real key
-    // auto-repeat always accompanies a keydown with a keypress. R is the
-    // only such hotkey among the supported keys, so without this follow-up
-    // keypress the synthetic keydown never triggers it.
-    if (type === "keydown") {
-      const keypressEvent = new KeyboardEvent("keypress", {
-        key: definition.key,
-        code: definition.code,
-        location: 0,
-        repeat: false,
-        bubbles: true,
-        cancelable: true,
-        composed: true
-      });
-      defineEventValue(keypressEvent, "keyCode", definition.keyCode);
-      defineEventValue(keypressEvent, "which", definition.keyCode);
-      defineEventValue(keypressEvent, "charCode", definition.keyCode);
-      document.dispatchEvent(keypressEvent);
-    }
   }
 
   function updatePanel() {
@@ -202,36 +190,38 @@
       .map(definition => definition.key.toUpperCase());
     const isAnyActive = activeLabels.length > 0;
 
+    const labels = activeLabels.join(" · ");
+    let status = restoreTask ? "等待恢复" : "未启用";
+    if (isAnyActive) status = `${pauseReason || "正在长按"}：${labels}`;
+    if (pendingRRelease) status = isAnyActive ? `${status}（R 待释放）` : "R 待释放";
     panel.classList.toggle("is-any-active", isAnyActive);
+    panel.classList.toggle("is-paused", Boolean(isAnyActive && pauseReason));
     if (activityDot) activityDot.hidden = !isAnyActive;
-    if (statusElement) {
-      statusElement.textContent = isAnyActive
-        ? `正在长按：${activeLabels.join(" · ")}`
-        : "未启用";
-    }
+    if (statusElement) statusElement.textContent = status;
+    if (titleElement) titleElement.title = status;
   }
 
-  // Persists the user's hold intent on every start/stop so a crash or an
-  // unexpected shutdown still restores the same set on the next launch.
   function persistActiveKeys() {
-    if (suppressPersistence) return;
-    writeUiState({ persistedActiveKeys: [...activeKeys] });
+    if (!shuttingDown && isAutoRestoreEnabled()) writeUiState({ persistedActiveKeys: [...activeKeys] });
   }
 
   function isAutoRestoreEnabled() {
     return readUiState().autoRestore === true;
   }
 
+  function cancelRestore() {
+    // Also covers API calls before DOMContentLoaded and callbacks already queued.
+    restoreCancelled = true;
+    const task = restoreTask;
+    restoreTask = undefined;
+    if (task) window.clearTimeout?.(task.timer);
+  }
+
   function setAutoRestore(enabled) {
-    if (enabled) {
-      // Seeding with the currently held keys makes "enable while holding"
-      // behave the way users expect.
-      writeUiState({ autoRestore: true, persistedActiveKeys: [...activeKeys] });
-    }
-    else {
-      writeUiState({ autoRestore: false, persistedActiveKeys: [] });
-    }
+    cancelRestore();
+    writeUiState({ autoRestore: enabled, persistedActiveKeys: enabled ? [...activeKeys] : [] });
     if (restoreToggleInput) restoreToggleInput.checked = enabled;
+    updatePanel();
   }
 
   function gameHotkeyLayerReady() {
@@ -244,59 +234,122 @@
   }
 
   function restorePersistedKeys() {
+    if (restoreCancelled || shuttingDown) return;
     const state = readUiState();
-    if (state.autoRestore !== true) return;
-    const persisted = Array.isArray(state.persistedActiveKeys) ? state.persistedActiveKeys : [];
-    const ids = persisted
-      .map(id => definitionsById.get(String(id).toLowerCase()))
-      .filter(definition => definition)
-      .map(definition => definition.id);
-    if (ids.length === 0) return;
+    if (state.autoRestore !== true || !Array.isArray(state.persistedActiveKeys)) return;
+    const ids = new Set(state.persistedActiveKeys
+      .filter(id => typeof id === "string")
+      .map(id => id.toLowerCase())
+      .filter(id => definitionsById.has(id)));
+    if (!ids.size) return;
 
-    const deadline = Date.now() + RESTORE_TIMEOUT_MS;
+    const task = { deadline: Date.now() + RESTORE_TIMEOUT_MS };
+    restoreTask = task;
     const attempt = () => {
-      // The user interacted first; their intent wins over the saved one.
-      if (activeKeys.size > 0) return;
-      if (!gameHotkeyLayerReady()) {
-        if (Date.now() < deadline) window.setTimeout(attempt, RESTORE_POLL_MS);
+      if (restoreTask !== task) return;
+      if (!isAutoRestoreEnabled() || Date.now() >= task.deadline) {
+        cancelRestore();
+        updatePanel();
         return;
       }
-      for (const id of ids) {
-        startKey(definitionsById.get(id));
+      if (!gameHotkeyLayerReady()) {
+        task.timer = window.setTimeout(attempt, RESTORE_POLL_MS);
+        return;
       }
+      restoreTask = undefined;
+      for (const id of ids) activeKeys.add(id);
+      reconcileKeys(false, true);
     };
-    window.setTimeout(attempt, RESTORE_POLL_MS);
-  }
-
-  function startKey(definition) {
-    if (!definition || activeKeys.has(definition.id)) return;
-    activeKeys.add(definition.id);
-    persistActiveKeys();
+    task.timer = window.setTimeout(attempt, RESTORE_POLL_MS);
     updatePanel();
-    syncMainHeartbeat();
-    dispatchSyntheticKey(definition, "keydown");
   }
 
-  function stopKey(definition) {
-    if (!definition || !activeKeys.has(definition.id)) return;
-    try {
-      dispatchSyntheticKey(definition, "keyup");
-    } finally {
-      activeKeys.delete(definition.id);
-      persistActiveKeys();
-      updatePanel();
-      syncMainHeartbeat();
+  function isEditing(element) {
+    if (!element) return false;
+    const tag = String(element.tagName || "").toLowerCase();
+    if (element.isContentEditable || tag === "textarea" || tag === "select") return true;
+    if (tag === "input" || (!tag && element.type)) {
+      return !/^(button|checkbox|radio|range|reset|submit|color|file|image|hidden)$/i.test(element.type);
+    }
+    return Boolean(element.closest?.('[contenteditable="true"], [contenteditable=""], [role="textbox"], .CodeMirror'));
+  }
+
+  function progressBarOpen() {
+    // GameKeyboard.bind("r", ..., "keyup") uses this exact guard in executeKey.
+    return globalThis.ui?.$viewModel?.modal?.progressBar !== undefined;
+  }
+
+  function currentPauseReason() {
+    if (isEditing(document.activeElement)) return "编辑中暂停";
+    if (globalThis.player?.options?.hotkeys === false) return "游戏快捷键已关闭";
+    if (progressBarOpen()) return "进度条暂停";
+    return "";
+  }
+
+  function releaseKey(definition) {
+    pressedKeys.delete(definition.id);
+    // The game's keyup handler ignores R during progress. Retry even if F4
+    // removed the last intent or the user is still editing when it finishes.
+    if (definition.id === "r") pendingRRelease = progressBarOpen();
+    dispatchSyntheticKey(definition, "keyup");
+  }
+
+  function updateRetryTimer() {
+    // No second repeating key loop: this fallback only waits for a blocked
+    // release or a paused renderer without a working main-process heartbeat.
+    const needed = !shuttingDown && (pendingRRelease || (!lastHeartbeat && activeKeys.size && pauseReason));
+    if (!needed) {
+      if (retryTimer !== undefined) window.clearTimeout?.(retryTimer);
+      retryTimer = undefined;
+    } else if (retryTimer === undefined) {
+      retryTimer = window.setTimeout(() => {
+        retryTimer = undefined;
+        if (!shuttingDown) reconcileKeys();
+      }, RESTORE_POLL_MS);
     }
   }
 
+  function reconcileKeys(pulse = false, intentChanged = false) {
+    const previousPause = pauseReason;
+    const wasPending = pendingRRelease;
+    pauseReason = activeKeys.size ? currentPauseReason() : "";
+    if (pendingRRelease && !progressBarOpen()) releaseKey(definitionsById.get("r"));
+    for (const definition of keyDefinitions) {
+      const { id } = definition;
+      if (pressedKeys.has(id) && (pulse || pauseReason || !activeKeys.has(id))) releaseKey(definition);
+      if (shuttingDown || pauseReason || !activeKeys.has(id) || pressedKeys.has(id)) continue;
+      pressedKeys.add(id);
+      dispatchSyntheticKey(definition, "keydown");
+      // Only R uses Mousetrap's printable-character binding; all others use KeySpin.
+      if (id === "r" && pressedKeys.has(id)) dispatchSyntheticKey(definition, "keypress");
+    }
+    if (shuttingDown) pendingRRelease = false;
+    syncMainHeartbeat();
+    updateRetryTimer();
+    if (intentChanged || previousPause !== pauseReason || wasPending !== pendingRRelease) updatePanel();
+  }
+
+  function setKey(definition, enabled) {
+    if (!definition || shuttingDown) return;
+    const hadRestore = Boolean(restoreTask);
+    cancelRestore();
+    if (enabled === activeKeys.has(definition.id) && !hadRestore) return;
+    if (enabled) activeKeys.add(definition.id);
+    else activeKeys.delete(definition.id);
+    persistActiveKeys();
+    reconcileKeys(false, true);
+  }
+
   function toggleKey(definition) {
-    if (!definition) return;
-    if (activeKeys.has(definition.id)) stopKey(definition);
-    else startKey(definition);
+    if (definition) setKey(definition, !activeKeys.has(definition.id));
   }
 
   function stopAll() {
-    for (const definition of [...keyDefinitions]) stopKey(definition);
+    cancelRestore();
+    activeKeys.clear();
+    // F4 is also an explicit reset while restoration is waiting or timed out.
+    persistActiveKeys();
+    reconcileKeys(false, true);
   }
 
   function isCompactPanel() {
@@ -366,6 +419,7 @@
 
   function relayoutPanel() {
     if (!panel) return;
+    endDrag();
     const state = readUiState();
     const manuallyMinimized = state.minimized === true;
     const autoCompact = !manuallyMinimized && !hasRoomForExpandedPanel();
@@ -381,7 +435,7 @@
   function setPanelMinimized(minimized, persist = true) {
     if (!panel) return;
 
-    if (minimized && !isCompactPanel()) saveExpandedPosition();
+    endDrag();
     if (persist) writeUiState({ minimized });
     relayoutPanel();
   }
@@ -399,18 +453,24 @@
   }
 
   function beginDrag(event) {
-    if (isCompactPanel() ||
+    if (dragState || isCompactPanel() || event.isPrimary === false ||
         event.button !== 0 || event.target.closest("button")) return;
 
     const rect = panel.getBoundingClientRect();
     dragState = {
+      handle: event.currentTarget,
       pointerId: event.pointerId,
+      moved: false,
       offsetX: event.clientX - rect.left,
       offsetY: event.clientY - rect.top
     };
 
     panel.classList.add("is-dragging");
-    event.currentTarget.setPointerCapture(event.pointerId);
+    try {
+      dragState.handle.setPointerCapture?.(event.pointerId);
+    } catch {
+      // Window listeners also cover hosts without pointer capture.
+    }
     event.preventDefault();
   }
 
@@ -421,6 +481,7 @@
       event.clientX - dragState.offsetX,
       event.clientY - dragState.offsetY
     );
+    dragState.moved = true;
     panel.style.left = `${position.x}px`;
     panel.style.top = `${position.y}px`;
     panel.style.right = "auto";
@@ -428,15 +489,18 @@
   }
 
   function endDrag(event) {
-    if (!dragState || event.pointerId !== dragState.pointerId) return;
+    if (!dragState) return;
+    if (event && event.pointerId !== dragState.pointerId) return;
 
-    panel.classList.remove("is-dragging");
-    const rect = panel.getBoundingClientRect();
-    writeUiState({
-      preferredX: Math.round(rect.left),
-      preferredY: Math.round(rect.top)
-    });
+    const { handle, pointerId, moved } = dragState;
     dragState = undefined;
+    panel.classList.remove("is-dragging");
+    try {
+      if (handle.hasPointerCapture?.(pointerId)) handle.releasePointerCapture(pointerId);
+    } catch {
+      // The pointer may have gone away before blur or lostpointercapture.
+    }
+    if (moved) saveExpandedPosition();
   }
 
   function createButton(definition) {
@@ -532,9 +596,11 @@
     document.body.append(panel);
 
     header.addEventListener("pointerdown", beginDrag);
-    header.addEventListener("pointermove", moveDrag);
-    header.addEventListener("pointerup", endDrag);
-    header.addEventListener("pointercancel", endDrag);
+    header.addEventListener("lostpointercapture", endDrag);
+    window.addEventListener("pointermove", moveDrag, true);
+    window.addEventListener("pointerup", endDrag, true);
+    window.addEventListener("pointercancel", endDrag, true);
+    window.addEventListener("blur", () => endDrag());
 
     collapseButton.addEventListener("click", () => {
       if (panel.classList.contains("is-auto-compact")) return;
@@ -563,21 +629,25 @@
   }
 
   function handleGlobalKeydown(event) {
-    if (event.repeat) return;
-
-    if (event.code === STOP_ALL_CODE) {
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      stopAll();
+    const stop = event.code === STOP_ALL_CODE;
+    const definition = definitionsByHotkey.get(event.code);
+    const modified = event.altKey || event.ctrlKey || event.shiftKey || event.metaKey;
+    if (modified || (!stop && (!definition || isEditing(document.activeElement) || event.isComposing))) {
+      if (restoreTask && event.isTrusted) {
+        cancelRestore();
+        updatePanel();
+      }
       return;
     }
 
-    const definition = definitionsByHotkey.get(event.code);
-    if (!definition) return;
-
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    toggleKey(definition);
+    // The game's own F12 achievement listens on document. Pass the first press through.
+    if (event.code !== "F12" || event.repeat) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+    if (event.repeat) return;
+    if (stop) stopAll();
+    else toggleKey(definition);
   }
 
   function install() {
@@ -587,17 +657,23 @@
     window.addEventListener("keydown", handleGlobalKeydown, true);
     window.addEventListener("resize", scheduleRelayout);
     window.addEventListener("beforeunload", () => {
-      // Shutdown cleanup must not overwrite what the user asked to restore.
-      suppressPersistence = true;
-      stopAll();
+      // Release delivered keys without clearing the user's persisted intent.
+      shuttingDown = true;
+      cancelRestore();
+      for (const definition of keyDefinitions) {
+        if (pressedKeys.has(definition.id)) releaseKey(definition);
+      }
+      pressedKeys.clear();
+      pendingRRelease = false;
+      syncMainHeartbeat();
     });
     restorePersistedKeys();
   }
 
   globalThis.ADHoldKeys = Object.freeze({
     version: MOD_VERSION,
-    start: key => startKey(definitionsById.get(String(key).toLowerCase())),
-    stop: key => stopKey(definitionsById.get(String(key).toLowerCase())),
+    start: key => setKey(definitionsById.get(String(key).toLowerCase()), true),
+    stop: key => setKey(definitionsById.get(String(key).toLowerCase()), false),
     toggle: key => toggleKey(definitionsById.get(String(key).toLowerCase())),
     stopAll,
     setAutoRestore: value => setAutoRestore(Boolean(value)),
